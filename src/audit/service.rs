@@ -136,7 +136,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn system_params_use_placeholder_actor() {
+    async fn system_params_keep_placeholder_actor_for_background_tasks() {
         let params = AuditEntryParams::system(
             AuditSeverity::Warning,
             "alert_action",
@@ -152,6 +152,25 @@ mod tests {
         assert_eq!(entries[0].action, "alert_action");
         assert_eq!(entries[0].resource, "alert-42");
         assert_eq!(entries[0].result, "escalated");
+    }
+
+    #[tokio::test]
+    async fn actor_params_record_authenticated_identity() {
+        let params = AuditEntryParams::actor(
+            "admin@corp.example",
+            AuditSeverity::Info,
+            "config_change",
+            "settings/keylime",
+            "SUCCESS",
+        );
+        let repo: Arc<dyn AuditRepository> = Arc::new(InMemoryAuditRepository::new());
+        let service = AuditService::new(repo.clone());
+        service.record(params).await.unwrap();
+
+        let entries = repo.query(&AuditFilter::default()).await.unwrap();
+        assert_eq!(entries[0].actor, "admin@corp.example");
+        assert_eq!(entries[0].action, "config_change");
+        assert!(repo.verify_chain().await.is_ok());
     }
 
     #[tokio::test]

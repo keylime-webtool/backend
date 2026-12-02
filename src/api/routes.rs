@@ -5,43 +5,96 @@ use axum::Router;
 use crate::state::AppState;
 
 use super::handlers;
-use super::middleware::require_write;
+use super::middleware::{
+    optional_auth, require_admin, require_auth, require_export, require_write,
+};
 use super::ws;
 
 /// Build the complete API router with all route groups.
 #[cfg(not(tarpaulin_include))]
 pub fn build_router(state: AppState) -> Router {
     Router::new()
-        .nest("/api", api_routes())
-        .route("/ws/events", get(ws::ws_handler))
-        // TODO: GET /metrics -- Prometheus metrics endpoint (FR-063)
-        // TODO: add CORS, tracing, rate limiting layers
+        .nest("/api", api_routes(state.clone()))
+        // WebSocket: identity is resolved on connect, but event streaming
+        // and subscription handling are a separate task (NFR-005/021).
+        .route(
+            "/ws/events",
+            get(ws::ws_handler).layer(middleware::from_fn_with_state(state.clone(), optional_auth)),
+        )
         .with_state(state)
+    // TODO: GET /metrics -- Prometheus metrics endpoint (FR-063)
+    // TODO: add CORS, tracing, rate limiting layers
 }
 
 #[cfg(not(tarpaulin_include))]
-fn api_routes() -> Router<AppState> {
+fn api_routes(state: AppState) -> Router<AppState> {
+    // Every route group below except /auth resolves the request identity
+    // first (optional_auth): an authenticated caller gets their JWT role,
+    // an anonymous caller gets the read-only Viewer role when anonymous
+    // viewer mode is enabled, and strict mode rejects with 401 (SR-001).
+    // Individual routes then enforce the SR-003 permission matrix on top
+    // (require_write / require_admin / require_export).
+    //
+    // Note: layers are applied per group rather than to a merged router --
+    // merging routers that carry group-level layers breaks sibling routes
+    // in axum 0.8.9.
+    let anonymous = middleware::from_fn_with_state(state.clone(), optional_auth);
+
     Router::new()
-        .nest("/auth", auth_routes())
-        .nest("/kpis", kpi_routes())
-        .nest("/agents", agent_routes())
-        .nest("/attestations", attestation_routes())
-        .nest("/policies", policy_routes())
-        .nest("/certificates", certificate_routes())
-        .nest("/alerts", alert_routes())
-        .nest("/audit-log", audit_routes())
-        .nest("/compliance", compliance_routes())
-        .nest("/integrations", integration_routes())
-        .nest("/performance", performance_routes())
-        .nest("/settings", settings_routes())
+        // The auth endpoints manage authentication themselves: login and
+        // callback are unauthenticated entry points, refresh requires a
+        // bearer token, and logout is idempotent for any caller.
+        .nest("/auth", auth_routes(state.clone()))
+        .nest("/kpis", kpi_routes().layer(anonymous.clone()))
+        .nest(
+            "/agents",
+            agent_routes(state.clone()).layer(anonymous.clone()),
+        )
+        .nest(
+            "/attestations",
+            attestation_routes(state.clone()).layer(anonymous.clone()),
+        )
+        .nest(
+            "/policies",
+            policy_routes(state.clone()).layer(anonymous.clone()),
+        )
+        .nest(
+            "/certificates",
+            certificate_routes(state.clone()).layer(anonymous.clone()),
+        )
+        .nest(
+            "/alerts",
+            alert_routes(state.clone()).layer(anonymous.clone()),
+        )
+        .nest(
+            "/audit-log",
+            audit_routes(state.clone()).layer(anonymous.clone()),
+        )
+        .nest(
+            "/compliance",
+            compliance_routes(state.clone()).layer(anonymous.clone()),
+        )
+        .nest(
+            "/integrations",
+            integration_routes(state.clone()).layer(anonymous.clone()),
+        )
+        .nest(
+            "/performance",
+            performance_routes().layer(anonymous.clone()),
+        )
+        .nest("/settings", settings_routes(state).layer(anonymous))
 }
 
 #[cfg(not(tarpaulin_include))]
-fn auth_routes() -> Router<AppState> {
+fn auth_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/login", post(handlers::auth::login))
         .route("/callback", post(handlers::auth::callback))
-        .route("/refresh", post(handlers::auth::refresh_token))
+        .route(
+            "/refresh",
+            post(handlers::auth::refresh_token)
+                .layer(middleware::from_fn_with_state(state, require_auth)),
+        )
         .route("/logout", post(handlers::auth::logout))
 }
 
@@ -51,35 +104,54 @@ fn kpi_routes() -> Router<AppState> {
 }
 
 #[cfg(not(tarpaulin_include))]
-fn agent_routes() -> Router<AppState> {
+fn agent_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/", get(handlers::agents::list_agents))
         .route("/search", get(handlers::agents::search_agents))
-        .route("/bulk", post(handlers::agents::bulk_action))
+        // Agent actions (reactivate/stop) and bulk operations are
+        // Operator+ (SR-003 matrix).
+        .route(
+            "/bulk",
+            post(handlers::agents::bulk_action)
+                .layer(middleware::from_fn_with_state(state.clone(), require_write)),
+        )
         .route("/{id}", get(handlers::agents::get_agent))
         .route(
             "/{id}/actions/{action}",
-            post(handlers::agents::agent_action),
+            post(handlers::agents::agent_action)
+                .layer(middleware::from_fn_with_state(state.clone(), require_write)),
         )
         .route("/{id}/timeline", get(handlers::agents::get_timeline))
         .route("/{id}/pcr", get(handlers::agents::get_pcr_values))
         .route("/{id}/ima-log", get(handlers::agents::get_ima_log))
         .route("/{id}/boot-log", get(handlers::agents::get_boot_log))
         .route("/{id}/certificates", get(handlers::agents::get_agent_certs))
-        .route("/{id}/raw", get(handlers::agents::get_raw_data))
-        .route("/{id}/raw/backend", get(handlers::agents::get_raw_backend))
+        // Raw agent data exposes TPM key material (EK/AK, IMA verification
+        // keys) -- Admin only per the SR-003 matrix.
+        .route(
+            "/{id}/raw",
+            get(handlers::agents::get_raw_data)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
+        )
+        .route(
+            "/{id}/raw/backend",
+            get(handlers::agents::get_raw_backend)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
+        )
         .route(
             "/{id}/raw/registrar",
-            get(handlers::agents::get_raw_registrar),
+            get(handlers::agents::get_raw_registrar)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         )
         .route(
             "/{id}/raw/verifier",
-            get(handlers::agents::get_raw_verifier),
+            get(handlers::agents::get_raw_verifier)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         )
 }
 
 #[cfg(not(tarpaulin_include))]
-fn attestation_routes() -> Router<AppState> {
+fn attestation_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/", get(handlers::attestations::list_attestations))
         .route("/summary", get(handlers::attestations::get_summary))
@@ -89,7 +161,9 @@ fn attestation_routes() -> Router<AppState> {
         .route("/incidents/{id}", get(handlers::attestations::get_incident))
         .route(
             "/incidents/{id}/rollback",
-            post(handlers::attestations::rollback_from_incident),
+            // Rolling back from an incident is a policy change (Admin).
+            post(handlers::attestations::rollback_from_incident)
+                .layer(middleware::from_fn_with_state(state, require_admin)),
         )
         .route(
             "/pipeline/{agent_id}",
@@ -110,32 +184,49 @@ fn attestation_routes() -> Router<AppState> {
 }
 
 #[cfg(not(tarpaulin_include))]
-fn policy_routes() -> Router<AppState> {
+fn policy_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/", get(handlers::policies::list_policies))
-        .route("/", post(handlers::policies::create_policy))
+        // Policy create/edit/delete/approve/rollback is Admin only
+        // (SR-003 matrix).
+        .route(
+            "/",
+            post(handlers::policies::create_policy)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
+        )
         .route(
             "/assignment-matrix",
             get(handlers::policies::assignment_matrix),
         )
         .route(
             "/changes/{id}/approve",
-            post(handlers::policies::approve_change),
+            post(handlers::policies::approve_change)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         )
         .route("/{id}", get(handlers::policies::get_policy))
-        .route("/{id}", put(handlers::policies::update_policy))
-        .route("/{id}", delete(handlers::policies::delete_policy))
+        .route(
+            "/{id}",
+            put(handlers::policies::update_policy)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
+        )
+        .route(
+            "/{id}",
+            delete(handlers::policies::delete_policy)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
+        )
         .route("/{id}/versions", get(handlers::policies::list_versions))
         .route("/{id}/diff", get(handlers::policies::diff_versions))
         .route(
             "/{id}/rollback/{version}",
-            post(handlers::policies::rollback_policy),
+            post(handlers::policies::rollback_policy)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         )
+        // Impact analysis is a read-only what-if computation (FR-038).
         .route("/{id}/impact", post(handlers::policies::impact_analysis))
 }
 
 #[cfg(not(tarpaulin_include))]
-fn certificate_routes() -> Router<AppState> {
+fn certificate_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/", get(handlers::certificates::list_certificates))
         .route("/expiry", get(handlers::certificates::expiry_summary))
@@ -145,47 +236,75 @@ fn certificate_routes() -> Router<AppState> {
         )
         .route("/timeline", get(handlers::certificates::timeline))
         .route("/{id}", get(handlers::certificates::get_certificate))
+        // PEM/DER downloads export TPM key material -- Admin only (SR-003).
         .route(
             "/{id}/download/pem",
-            get(handlers::certificates::download_pem),
+            get(handlers::certificates::download_pem)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         )
         .route(
             "/{id}/download/der",
-            get(handlers::certificates::download_der),
+            get(handlers::certificates::download_der)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         )
 }
 
 #[cfg(not(tarpaulin_include))]
-fn alert_routes() -> Router<AppState> {
+fn alert_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/", get(handlers::alerts::list_alerts))
         .route("/summary", get(handlers::alerts::get_summary))
-        .route("/thresholds", put(handlers::alerts::update_thresholds))
+        // Configuring alert thresholds is Admin only (SR-003 matrix).
+        .route(
+            "/thresholds",
+            put(handlers::alerts::update_thresholds)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
+        )
         .route("/notifications", get(handlers::alerts::list_notifications))
         .route("/{id}", get(handlers::alerts::get_alert))
+        // Alert lifecycle management is Operator+ (SR-003 matrix).
         .route(
             "/{id}/acknowledge",
-            post(handlers::alerts::acknowledge_alert),
+            post(handlers::alerts::acknowledge_alert)
+                .layer(middleware::from_fn_with_state(state.clone(), require_write)),
         )
         .route(
             "/{id}/investigate",
-            post(handlers::alerts::investigate_alert),
+            post(handlers::alerts::investigate_alert)
+                .layer(middleware::from_fn_with_state(state.clone(), require_write)),
         )
-        .route("/{id}/resolve", post(handlers::alerts::resolve_alert))
-        .route("/{id}/dismiss", post(handlers::alerts::dismiss_alert))
-        .route("/{id}/escalate", post(handlers::alerts::escalate_alert))
+        .route(
+            "/{id}/resolve",
+            post(handlers::alerts::resolve_alert)
+                .layer(middleware::from_fn_with_state(state.clone(), require_write)),
+        )
+        .route(
+            "/{id}/dismiss",
+            post(handlers::alerts::dismiss_alert)
+                .layer(middleware::from_fn_with_state(state.clone(), require_write)),
+        )
+        .route(
+            "/{id}/escalate",
+            post(handlers::alerts::escalate_alert)
+                .layer(middleware::from_fn_with_state(state, require_write)),
+        )
 }
 
 #[cfg(not(tarpaulin_include))]
-fn audit_routes() -> Router<AppState> {
+fn audit_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/", get(handlers::audit::list_audit_events))
         .route("/verify", get(handlers::audit::verify_chain))
-        .route("/export", get(handlers::audit::export_audit_log))
+        // Exports are Operator+ (SR-003 matrix).
+        .route(
+            "/export",
+            get(handlers::audit::export_audit_log)
+                .layer(middleware::from_fn_with_state(state, require_export)),
+        )
 }
 
 #[cfg(not(tarpaulin_include))]
-fn compliance_routes() -> Router<AppState> {
+fn compliance_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/frameworks", get(handlers::compliance::list_frameworks))
         .route(
@@ -194,12 +313,13 @@ fn compliance_routes() -> Router<AppState> {
         )
         .route(
             "/reports/{framework}/export",
-            post(handlers::compliance::export_report),
+            post(handlers::compliance::export_report)
+                .layer(middleware::from_fn_with_state(state, require_export)),
         )
 }
 
 #[cfg(not(tarpaulin_include))]
-fn integration_routes() -> Router<AppState> {
+fn integration_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/status", get(handlers::integrations::connectivity_status))
         .route("/durable", get(handlers::integrations::durable_backends))
@@ -210,7 +330,9 @@ fn integration_routes() -> Router<AppState> {
         .route("/siem", get(handlers::integrations::siem_status))
         .route(
             "/ssh-check/{service_name}",
-            get(handlers::integrations::ssh_check).layer(middleware::from_fn(require_write)),
+            // SSH reachability probe requires Operator+ (SR-003 matrix).
+            get(handlers::integrations::ssh_check)
+                .layer(middleware::from_fn_with_state(state, require_write)),
         )
 }
 
@@ -229,13 +351,19 @@ fn performance_routes() -> Router<AppState> {
 }
 
 #[cfg(not(tarpaulin_include))]
-fn settings_routes() -> Router<AppState> {
+fn settings_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/keylime", get(handlers::settings::get_keylime))
-        .route("/keylime", put(handlers::settings::update_keylime))
+        // Runtime settings updates are Operator+ (SR-003 matrix).
+        .route(
+            "/keylime",
+            put(handlers::settings::update_keylime)
+                .layer(middleware::from_fn_with_state(state.clone(), require_write)),
+        )
         .route("/certificates", get(handlers::settings::get_certificates))
         .route(
             "/certificates",
-            put(handlers::settings::update_certificates),
+            put(handlers::settings::update_certificates)
+                .layer(middleware::from_fn_with_state(state, require_write)),
         )
 }

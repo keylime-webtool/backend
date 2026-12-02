@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use crate::api::response::{ApiResponse, PaginatedResponse};
 use crate::audit::logger::{AuditEntryParams, AuditSeverity};
+use crate::auth::service::AuthIdentity;
 use crate::error::{AppError, AppResult};
 use crate::models::alert::{Alert, AlertSummary};
 use crate::state::AppState;
@@ -17,12 +18,19 @@ pub struct AlertListParams {
     pub per_page: Option<u64>,
 }
 
-/// Append an `alert_action` audit entry for a successful lifecycle change.
+/// Append an `alert_action` audit entry for a successful lifecycle change,
+/// attributed to the authenticated actor (SDD 3.5.3).
 ///
 /// Audit failures are logged but never fail the user-facing operation.
-async fn record_alert_action(state: &AppState, alert_id: Uuid, result: &str) {
+async fn record_alert_action(state: &AppState, alert_id: Uuid, result: &str, actor: &str) {
     let resource = alert_id.to_string();
-    let params = AuditEntryParams::system(AuditSeverity::Info, "alert_action", &resource, result);
+    let params = AuditEntryParams::actor(
+        actor,
+        AuditSeverity::Info,
+        "alert_action",
+        &resource,
+        result,
+    );
     if let Err(e) = state.audit.record(params).await {
         tracing::warn!("failed to record audit entry for alert {alert_id}: {e}");
     }
@@ -87,13 +95,14 @@ pub async fn get_alert(
 pub async fn acknowledge_alert(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> AppResult<Json<ApiResponse<()>>> {
     state
         .alert_repo
         .acknowledge(id)
         .await
         .map_err(AppError::BadRequest)?;
-    record_alert_action(&state, id, "acknowledged").await;
+    record_alert_action(&state, id, "acknowledged", identity.actor()).await;
     Ok(Json(ApiResponse::ok(())))
 }
 
@@ -106,6 +115,7 @@ pub struct InvestigateRequest {
 pub async fn investigate_alert(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
     Json(body): Json<InvestigateRequest>,
 ) -> AppResult<Json<ApiResponse<()>>> {
     state
@@ -113,7 +123,7 @@ pub async fn investigate_alert(
         .investigate(id, body.assigned_to)
         .await
         .map_err(AppError::BadRequest)?;
-    record_alert_action(&state, id, "investigated").await;
+    record_alert_action(&state, id, "investigated", identity.actor()).await;
     Ok(Json(ApiResponse::ok(())))
 }
 
@@ -126,6 +136,7 @@ pub struct ResolveRequest {
 pub async fn resolve_alert(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
     Json(body): Json<ResolveRequest>,
 ) -> AppResult<Json<ApiResponse<()>>> {
     state
@@ -133,7 +144,7 @@ pub async fn resolve_alert(
         .resolve(id, body.resolution)
         .await
         .map_err(AppError::BadRequest)?;
-    record_alert_action(&state, id, "resolved").await;
+    record_alert_action(&state, id, "resolved", identity.actor()).await;
     Ok(Json(ApiResponse::ok(())))
 }
 
@@ -141,13 +152,14 @@ pub async fn resolve_alert(
 pub async fn dismiss_alert(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> AppResult<Json<ApiResponse<()>>> {
     state
         .alert_repo
         .dismiss(id)
         .await
         .map_err(AppError::BadRequest)?;
-    record_alert_action(&state, id, "dismissed").await;
+    record_alert_action(&state, id, "dismissed", identity.actor()).await;
     Ok(Json(ApiResponse::ok(())))
 }
 
@@ -155,13 +167,14 @@ pub async fn dismiss_alert(
 pub async fn escalate_alert(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> AppResult<Json<ApiResponse<()>>> {
     state
         .alert_repo
         .escalate(id)
         .await
         .map_err(AppError::BadRequest)?;
-    record_alert_action(&state, id, "escalated").await;
+    record_alert_action(&state, id, "escalated", identity.actor()).await;
     Ok(Json(ApiResponse::ok(())))
 }
 
@@ -191,6 +204,7 @@ pub async fn update_thresholds(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::rbac::Role;
     use crate::config::KeylimeConfig;
     use crate::keylime::client::KeylimeClient;
     use crate::repository::audit::AuditFilter;
@@ -220,6 +234,17 @@ mod tests {
         )
     }
 
+    fn operator_identity() -> AuthIdentity {
+        AuthIdentity::authenticated(crate::auth::jwt::Claims {
+            sub: "operator@corp.example".to_string(),
+            role: Role::Operator,
+            iat: 0,
+            exp: 0,
+            session_id: "test-session".to_string(),
+            tenant_id: None,
+        })
+    }
+
     #[tokio::test]
     async fn acknowledge_records_alert_action_audit_entry() {
         let state = test_state();
@@ -231,9 +256,13 @@ mod tests {
             .unwrap()
             .id;
 
-        let _ = acknowledge_alert(State(state.clone()), Path(id))
-            .await
-            .unwrap();
+        let _ = acknowledge_alert(
+            State(state.clone()),
+            Path(id),
+            axum::Extension(operator_identity()),
+        )
+        .await
+        .unwrap();
 
         let entries = state
             .audit_repo
@@ -244,7 +273,7 @@ mod tests {
         assert_eq!(entries[0].action, "alert_action");
         assert_eq!(entries[0].resource, id.to_string());
         assert_eq!(entries[0].result, "acknowledged");
-        assert_eq!(entries[0].actor, "system");
+        assert_eq!(entries[0].actor, "operator@corp.example");
     }
 
     #[tokio::test]
@@ -258,7 +287,12 @@ mod tests {
             .unwrap()
             .id;
 
-        let result = acknowledge_alert(State(state.clone()), Path(id)).await;
+        let result = acknowledge_alert(
+            State(state.clone()),
+            Path(id),
+            axum::Extension(operator_identity()),
+        )
+        .await;
 
         assert!(result.is_err());
         let entries = state

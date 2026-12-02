@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use uuid::Uuid;
 
 /// Server-side session store for revocation support (SR-011).
 /// Tracks active session IDs; revoking a session invalidates the JWT
@@ -9,6 +10,11 @@ use tokio::sync::RwLock;
 pub struct SessionStore {
     /// Set of revoked session IDs.
     revoked: Arc<RwLock<HashSet<String>>>,
+}
+
+/// Generate a fresh, unpredictable session identifier.
+pub fn new_session_id() -> String {
+    Uuid::new_v4().to_string()
 }
 
 impl SessionStore {
@@ -67,6 +73,16 @@ mod tests {
         assert!(store.is_revoked("a").await);
         assert!(store.is_revoked("b").await);
         assert!(!store.is_revoked("c").await);
+    }
+
+    #[test]
+    fn new_session_ids_are_unique() {
+        assert_ne!(new_session_id(), new_session_id());
+    }
+
+    #[test]
+    fn new_session_id_is_valid_uuid() {
+        assert!(Uuid::parse_str(&new_session_id()).is_ok());
     }
 
     #[test]

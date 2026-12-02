@@ -108,14 +108,120 @@ pub struct AuthConfig {
     pub session_timeout_secs: u64,
     #[serde(default = "default_true")]
     pub mfa_required_for_admin: bool,
+    /// When true, unauthenticated requests get the read-only Viewer role
+    /// (SR-001, anonymous viewer mode).
+    #[serde(default = "default_true")]
+    pub anonymous_viewer: bool,
+    /// How OIDC claims map to dashboard roles (SDD 3.5.3, IR-024).
+    #[serde(default)]
+    pub role_mapping: RoleMappingMode,
+    /// Which ID-token claim carries the MFA signal (SR-002).
+    #[serde(default)]
+    pub mfa_claim: MfaClaimConfig,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct OidcConfig {
     pub issuer: String,
+    /// Client id sent in every authorization request. Defaults to the
+    /// dashboard's conventional registration name.
+    #[serde(default = "default_oidc_client_id")]
     pub client_id: String,
+    /// Empty for a public client: the code exchange is protected by
+    /// PKCE S256 instead of a shared secret (RFC 7636).
+    #[serde(default)]
     pub client_secret: String,
+    #[serde(default = "default_oidc_redirect_uri")]
     pub redirect_uri: String,
+}
+
+/// The client name this dashboard registers with the IdP. Convention, not
+/// a secret: the IdP must have a client with this id (public access type,
+/// the dashboard's redirect URI, PKCE enabled) unless `OIDC_CLIENT_ID`
+/// says otherwise.
+pub const DEFAULT_OIDC_CLIENT_ID: &str = "keylime-dashboard";
+
+/// Where the IdP sends the user back after login: the SPA callback route.
+/// The default matches a local Vite dev server; a deployment behind
+/// another origin must set `OIDC_REDIRECT_URI` (and register it on the
+/// IdP client, which rejects unknown redirect URIs).
+pub const DEFAULT_OIDC_REDIRECT_URI: &str = "http://localhost:5173/auth/callback";
+
+fn default_oidc_client_id() -> String {
+    DEFAULT_OIDC_CLIENT_ID.to_string()
+}
+
+fn default_oidc_redirect_uri() -> String {
+    DEFAULT_OIDC_REDIRECT_URI.to_string()
+}
+
+impl OidcConfig {
+    /// OIDC settings from `OIDC_ISSUER_URL` — the only required variable.
+    /// `OIDC_CLIENT_ID` (default `keylime-dashboard`), `OIDC_CLIENT_SECRET`
+    /// (empty = public client with PKCE), and `OIDC_REDIRECT_URI`
+    /// (default = local SPA callback route) are all optional.
+    ///
+    /// Returns `None` when no issuer is configured.
+    pub fn from_env() -> Option<Self> {
+        let issuer = std::env::var("OIDC_ISSUER_URL").ok()?;
+        Some(Self {
+            issuer,
+            client_id: std::env::var("OIDC_CLIENT_ID")
+                .ok()
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(default_oidc_client_id),
+            client_secret: std::env::var("OIDC_CLIENT_SECRET").unwrap_or_default(),
+            redirect_uri: std::env::var("OIDC_REDIRECT_URI")
+                .ok()
+                .filter(|uri| !uri.is_empty())
+                .unwrap_or_else(default_oidc_redirect_uri),
+        })
+    }
+
+    /// Whether every field required for the authorization-code flow is set.
+    /// Only the issuer is mandatory: the client id, secret (public client),
+    /// and redirect URI all have defaults.
+    pub fn is_complete(&self) -> bool {
+        !self.issuer.is_empty()
+    }
+
+    /// Whether this is a public client (no shared secret; PKCE only).
+    pub fn is_public_client(&self) -> bool {
+        self.client_secret.is_empty()
+    }
+}
+
+/// How OIDC claims are translated into dashboard roles (SDD 3.5.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleMappingMode {
+    /// Bootstrap mapping: authenticated + MFA claim -> Admin,
+    /// authenticated without MFA -> Viewer. Operator is reserved and never
+    /// assigned (IR-024).
+    #[default]
+    Bootstrap,
+    /// IdP group-to-role assignment. Not implemented yet; until it lands,
+    /// no mapping grants privileged roles.
+    Groups,
+}
+
+/// The ID-token claim that signals completed MFA and the values that count
+/// as "MFA done" (SR-002). Red Hat SSO / Keycloak exposes `acr = "1"`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MfaClaimConfig {
+    #[serde(default = "default_mfa_claim")]
+    pub claim: String,
+    #[serde(default = "default_mfa_values")]
+    pub accepted_values: Vec<String>,
+}
+
+impl Default for MfaClaimConfig {
+    fn default() -> Self {
+        Self {
+            claim: default_mfa_claim(),
+            accepted_values: default_mfa_values(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -224,4 +330,67 @@ fn default_observation_interval_secs() -> u64 {
 }
 fn default_ssh_port() -> u16 {
     22
+}
+fn default_mfa_claim() -> String {
+    "acr".to_string()
+}
+fn default_mfa_values() -> Vec<String> {
+    vec!["1".to_string()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn issuer_only_config() -> OidcConfig {
+        OidcConfig {
+            issuer: "https://sso.example.com/realms/dashboard".to_string(),
+            client_id: default_oidc_client_id(),
+            client_secret: String::new(),
+            redirect_uri: default_oidc_redirect_uri(),
+        }
+    }
+
+    #[test]
+    fn issuer_only_config_is_complete_public_client() {
+        let config = issuer_only_config();
+        assert!(config.is_complete());
+        assert!(config.is_public_client());
+    }
+
+    #[test]
+    fn confidential_client_is_not_public() {
+        let mut config = issuer_only_config();
+        config.client_secret = "shared-secret".to_string();
+        assert!(!config.is_public_client());
+    }
+
+    #[test]
+    fn empty_issuer_is_incomplete() {
+        let mut config = issuer_only_config();
+        config.issuer = String::new();
+        assert!(!config.is_complete());
+    }
+
+    #[test]
+    fn client_id_defaults_to_keylime_dashboard() {
+        assert_eq!(default_oidc_client_id(), "keylime-dashboard");
+    }
+
+    #[test]
+    fn redirect_uri_defaults_to_local_spa_callback() {
+        assert_eq!(
+            default_oidc_redirect_uri(),
+            "http://localhost:5173/auth/callback"
+        );
+    }
+
+    #[test]
+    fn toml_config_defaults_client_id_secret_and_redirect_uri() {
+        let config: OidcConfig = toml::from_str(r#"issuer = "https://idp.example.com""#).unwrap();
+        assert_eq!(config.client_id, "keylime-dashboard");
+        assert_eq!(config.redirect_uri, "http://localhost:5173/auth/callback");
+        assert!(config.is_public_client());
+        assert!(config.is_complete());
+    }
 }

@@ -8,6 +8,7 @@ use tracing_subscriber::EnvFilter;
 
 use keylime_webtool_backend::api::routes;
 use keylime_webtool_backend::audit::service::AuditService;
+use keylime_webtool_backend::auth::service::{auth_service_from_env, AuthService};
 use keylime_webtool_backend::config::KeylimeConfig;
 use keylime_webtool_backend::keylime::client::KeylimeClient;
 use keylime_webtool_backend::repository::{
@@ -106,6 +107,11 @@ async fn main() -> anyhow::Result<()> {
     // recorded before a restart keep linking (FR-061, SR-015).
     let audit_service = Arc::new(AuditService::resume(repos.audit.clone()).await?);
 
+    // Resolve auth settings (fails fast when JWT_SECRET is unset in
+    // release builds) and discover the OIDC provider when configured
+    // (SR-001/002/010/011).
+    let auth_service: Arc<AuthService> = Arc::new(auth_service_from_env().await?);
+
     let state = AppState::new(
         keylime_client,
         repos.alert,
@@ -116,7 +122,8 @@ async fn main() -> anyhow::Result<()> {
         config_path,
         seed_mock_data,
     )
-    .with_audit_service(audit_service);
+    .with_audit_service(audit_service)
+    .with_auth(auth_service);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
 

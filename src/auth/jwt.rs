@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 use super::rbac::Role;
 use crate::error::{AppError, AppResult};
 
+/// Session token lifetime (SR-010: short-lived JWT, 15 minutes maximum).
+pub const SESSION_TOKEN_TTL_SECS: i64 = 900;
+
+/// Single default tenant until multi-tenancy lands (Phase 3, SR-019).
+pub const DEFAULT_TENANT_ID: &str = "default";
+
 /// JWT claims for dashboard session tokens (SR-010).
 /// Tokens are short-lived (15 min default) with refresh rotation.
 #[derive(Debug, Clone, Serialize, Deserialize)]

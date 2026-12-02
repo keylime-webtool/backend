@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::audit::service::AuditService;
+use crate::auth::service::{AuthService, AuthSettings};
 use crate::config::SshConfig;
 use crate::keylime::client::KeylimeClient;
 use crate::repository::{
@@ -30,6 +31,7 @@ pub struct AppState {
     pub audit_repo: Arc<dyn AuditRepository>,
     pub audit: Arc<AuditService>,
     pub cache: Arc<dyn CacheBackend>,
+    pub auth: Arc<AuthService>,
     config_path: Option<PathBuf>,
     seed_mock_data: Arc<AtomicBool>,
     ssh_config: Arc<SshConfig>,
@@ -56,6 +58,7 @@ impl AppState {
             audit: Arc::new(AuditService::new(audit_repo.clone())),
             audit_repo,
             cache,
+            auth: Arc::new(AuthService::new(AuthSettings::development())),
             config_path,
             seed_mock_data: Arc::new(AtomicBool::new(seed_mock_data)),
             ssh_config: Arc::new(SshConfig::default()),
@@ -65,6 +68,13 @@ impl AppState {
 
     pub fn with_ssh_config(mut self, ssh_config: SshConfig) -> Self {
         self.ssh_config = Arc::new(ssh_config);
+        self
+    }
+
+    /// Replace the default development auth service with an
+    /// environment-configured one (production startup).
+    pub fn with_auth(mut self, auth: Arc<AuthService>) -> Self {
+        self.auth = auth;
         self
     }
 

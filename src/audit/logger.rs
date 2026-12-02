@@ -57,8 +57,28 @@ pub struct AuditEntryParams<'a> {
 }
 
 impl<'a> AuditEntryParams<'a> {
-    /// Parameters for an action triggered by the backend itself.
-    // TODO(SR-001): use JWT claims actor once require_auth is wired
+    /// Parameters for an action performed by an authenticated dashboard
+    /// user (the `sub`/email claim per SDD 3.5.3).
+    pub fn actor(
+        actor: &'a str,
+        severity: AuditSeverity,
+        action: &'a str,
+        resource: &'a str,
+        result: &'a str,
+    ) -> Self {
+        Self {
+            severity,
+            actor,
+            action,
+            resource,
+            source_ip: "unknown",
+            user_agent: None,
+            result,
+        }
+    }
+
+    /// Parameters for an action triggered by the backend itself
+    /// (background tasks, startup logic).
     pub fn system(
         severity: AuditSeverity,
         action: &'a str,
@@ -308,6 +328,34 @@ mod tests {
             let deserialized: AuditSeverity = serde_json::from_str(&json).unwrap();
             assert_eq!(deserialized, sev);
         }
+    }
+
+    #[test]
+    fn actor_params_use_given_actor() {
+        let params = AuditEntryParams::actor(
+            "admin@corp.example",
+            AuditSeverity::Warning,
+            "alert_action",
+            "alert-42",
+            "escalated",
+        );
+        let mut logger = AuditLogger::new(None, 1);
+        let entry = logger.create_entry(params);
+
+        assert_eq!(entry.actor, "admin@corp.example");
+        assert_eq!(entry.action, "alert_action");
+        assert_eq!(entry.resource, "alert-42");
+        assert_eq!(entry.result, "escalated");
+    }
+
+    #[test]
+    fn system_params_use_system_actor() {
+        let params =
+            AuditEntryParams::system(AuditSeverity::Info, "observation", "agents", "SUCCESS");
+        let mut logger = AuditLogger::new(None, 1);
+        let entry = logger.create_entry(params);
+
+        assert_eq!(entry.actor, "system");
     }
 
     #[test]
