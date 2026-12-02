@@ -6,17 +6,24 @@ use std::path::PathBuf;
 
 use crate::api::response::ApiResponse;
 use crate::audit::logger::{AuditEntryParams, AuditSeverity};
+use crate::auth::service::AuthIdentity;
 use crate::config::{KeylimeConfig, MtlsConfig};
 use crate::error::{AppError, AppResult};
 use crate::keylime::client::KeylimeClient;
 use crate::state::AppState;
 
-/// Append a `config_change` audit entry for a successful settings update.
+/// Append a `config_change` audit entry for a successful settings update,
+/// attributed to the authenticated actor (SDD 3.5.3).
 ///
 /// Audit failures are logged but never fail the user-facing operation.
-async fn record_config_change(state: &AppState, resource: &str) {
-    let params =
-        AuditEntryParams::system(AuditSeverity::Info, "config_change", resource, "SUCCESS");
+async fn record_config_change(state: &AppState, resource: &str, actor: &str) {
+    let params = AuditEntryParams::actor(
+        actor,
+        AuditSeverity::Info,
+        "config_change",
+        resource,
+        "SUCCESS",
+    );
     if let Err(e) = state.audit.record(params).await {
         tracing::warn!("failed to record audit entry for {resource}: {e}");
     }
@@ -53,6 +60,7 @@ pub async fn get_keylime(
 /// Builds a new KeylimeClient with the provided URLs and swaps it in.
 pub async fn update_keylime(
     State(state): State<AppState>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
     Json(body): Json<KeylimeSettings>,
 ) -> AppResult<Json<ApiResponse<KeylimeSettings>>> {
     validate_keylime_urls(&body.verifier_url, &body.registrar_url)
@@ -78,7 +86,7 @@ pub async fn update_keylime(
     }
 
     state.persist_settings();
-    record_config_change(&state, "settings/keylime").await;
+    record_config_change(&state, "settings/keylime", identity.actor()).await;
 
     let settings = KeylimeSettings {
         verifier_url: body.verifier_url,
@@ -131,6 +139,7 @@ pub async fn get_certificates(
 /// Rebuilds the KeylimeClient and swaps it in.
 pub async fn update_certificates(
     State(state): State<AppState>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
     Json(body): Json<CertificateSettings>,
 ) -> AppResult<Json<ApiResponse<CertificateSettings>>> {
     let (has_cert, has_key, has_ca) = resolve_mtls_fields(
@@ -201,7 +210,7 @@ pub async fn update_certificates(
     let new_client = KeylimeClient::new(config)?;
     state.swap_keylime(new_client);
     state.persist_settings();
-    record_config_change(&state, "settings/certificates").await;
+    record_config_change(&state, "settings/certificates", identity.actor()).await;
 
     let kl = state.keylime();
     let result = match kl.mtls_config() {
@@ -240,6 +249,7 @@ pub(crate) fn resolve_mtls_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::rbac::Role;
     use crate::config::KeylimeConfig;
     use crate::keylime::client::KeylimeClient;
     use crate::repository::audit::AuditFilter;
@@ -269,6 +279,17 @@ mod tests {
         )
     }
 
+    fn operator_identity() -> AuthIdentity {
+        AuthIdentity::authenticated(crate::auth::jwt::Claims {
+            sub: "operator@corp.example".to_string(),
+            role: Role::Operator,
+            iat: 0,
+            exp: 0,
+            session_id: "test-session".to_string(),
+            tenant_id: None,
+        })
+    }
+
     #[tokio::test]
     async fn update_keylime_records_config_change_audit_entry() {
         let state = test_state();
@@ -278,9 +299,13 @@ mod tests {
             seed_mock_data: None,
         };
 
-        let _ = update_keylime(State(state.clone()), Json(body))
-            .await
-            .unwrap();
+        let _ = update_keylime(
+            State(state.clone()),
+            axum::Extension(operator_identity()),
+            Json(body),
+        )
+        .await
+        .unwrap();
 
         let entries = state
             .audit_repo
@@ -291,6 +316,7 @@ mod tests {
         assert_eq!(entries[0].action, "config_change");
         assert_eq!(entries[0].resource, "settings/keylime");
         assert_eq!(entries[0].result, "SUCCESS");
+        assert_eq!(entries[0].actor, "operator@corp.example");
     }
 
     #[tokio::test]
@@ -302,7 +328,12 @@ mod tests {
             seed_mock_data: None,
         };
 
-        let result = update_keylime(State(state.clone()), Json(body)).await;
+        let result = update_keylime(
+            State(state.clone()),
+            axum::Extension(operator_identity()),
+            Json(body),
+        )
+        .await;
 
         assert!(result.is_err());
         let entries = state

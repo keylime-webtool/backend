@@ -8,8 +8,8 @@ use url::Url;
 
 use crate::api::response::ApiResponse;
 use crate::audit::logger::{AuditEntryParams, AuditSeverity};
-use crate::auth::jwt::Claims;
 use crate::auth::rbac::Permission;
+use crate::auth::service::AuthIdentity;
 use crate::error::{AppError, AppResult};
 use crate::models::kpi::{ServiceHealth, ServiceStatus};
 use crate::state::AppState;
@@ -44,16 +44,14 @@ fn resolve_ssh_port(state: &AppState, service_name: &str) -> u16 {
 /// GET /api/integrations/status -- Backend connectivity status (FR-057).
 pub async fn connectivity_status(
     State(state): State<AppState>,
-    claims: Option<Extension<Claims>>,
+    Extension(identity): Extension<AuthIdentity>,
 ) -> AppResult<Json<ApiResponse<Vec<ServiceHealth>>>> {
     let mut services = Vec::new();
 
     let ssh_enabled = state.ssh_config().enabled;
-    let can_see_ssh = ssh_enabled
-        && claims
-            .as_ref()
-            .map(|c| c.role.has_permission(Permission::Write))
-            .unwrap_or(false);
+    // The SSH Connect action is rendered only for Operator+ (FR-086);
+    // anonymous viewers and authenticated Viewers do not see endpoints.
+    let can_see_ssh = ssh_enabled && identity.role().has_permission(Permission::Write);
 
     // Check Verifier connectivity (bypasses circuit breaker so health check is always live)
     let verifier_start = Instant::now();
@@ -121,6 +119,7 @@ pub async fn connectivity_status(
 /// Requires Write permission (Operator+).
 pub async fn ssh_check(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthIdentity>,
     Path(service_name): Path<String>,
 ) -> AppResult<Json<ApiResponse<SshCheckResult>>> {
     if !state.ssh_config().enabled {
@@ -157,6 +156,7 @@ pub async fn ssh_check(
     record_integration_check(
         &state,
         &service_name,
+        identity.actor(),
         reachable,
         if reachable { Some(latency) } else { None },
     )
@@ -171,12 +171,14 @@ pub async fn ssh_check(
     })))
 }
 
-/// Append an `integration_check` audit entry for an SSH probe.
+/// Append an `integration_check` audit entry for an SSH probe, attributed
+/// to the authenticated actor (SDD 3.5.3).
 ///
 /// Audit failures are logged but never fail the user-facing operation.
 async fn record_integration_check(
     state: &AppState,
     service_name: &str,
+    actor: &str,
     reachable: bool,
     latency_ms: Option<u64>,
 ) {
@@ -190,7 +192,8 @@ async fn record_integration_check(
     } else {
         AuditSeverity::Warning
     };
-    let params = AuditEntryParams::system(severity, "integration_check", service_name, &result);
+    let params =
+        AuditEntryParams::actor(actor, severity, "integration_check", service_name, &result);
     if let Err(e) = state.audit.record(params).await {
         tracing::warn!("failed to record audit entry for ssh-check {service_name}: {e}");
     }
@@ -412,9 +415,13 @@ mod tests {
     #[tokio::test]
     async fn ssh_check_records_integration_check_audit_entry() {
         let state = test_state_with_ssh();
-        let reachable_probe = ssh_check(State(state.clone()), Path("verifier".to_string()))
-            .await
-            .unwrap();
+        let reachable_probe = ssh_check(
+            State(state.clone()),
+            Extension(operator_identity()),
+            Path("verifier".to_string()),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(reachable_probe.0.data.unwrap().service, "verifier");
 
@@ -426,6 +433,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].action, "integration_check");
         assert_eq!(entries[0].resource, "verifier");
+        assert_eq!(entries[0].actor, "operator@corp.example");
         assert!(
             entries[0].result == "UNREACHABLE" || entries[0].result.starts_with("SUCCESS"),
             "unexpected result: {}",
@@ -445,7 +453,12 @@ mod tests {
             },
         );
 
-        let result = ssh_check(State(state.clone()), Path("verifier".to_string())).await;
+        let result = ssh_check(
+            State(state.clone()),
+            Extension(operator_identity()),
+            Path("verifier".to_string()),
+        )
+        .await;
 
         assert!(result.is_err());
         let entries = state
@@ -481,6 +494,17 @@ mod tests {
             enabled: true,
             default_port: 22,
             ports: HashMap::new(),
+        })
+    }
+
+    fn operator_identity() -> AuthIdentity {
+        AuthIdentity::authenticated(crate::auth::jwt::Claims {
+            sub: "operator@corp.example".to_string(),
+            role: Role::Operator,
+            iat: 0,
+            exp: 0,
+            session_id: "test-session".to_string(),
+            tenant_id: None,
         })
     }
 }

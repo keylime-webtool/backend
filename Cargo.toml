@@ -74,7 +74,6 @@ ignored = [
     "ipnet",
     "metrics",
     "metrics-exporter-prometheus",
-    "openidconnect",
     "opentelemetry",
     "rustls",
     "rustls-pki-types",
@@ -96,3 +95,7 @@ tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.12", features = ["json"] }
 rcgen = "0.13"
 time = "0.3"
+rsa = { version = "0.9", features = ["sha2"] }
+base64 = "0.22"
+serde_json = "1"
+jsonwebtoken = "9"

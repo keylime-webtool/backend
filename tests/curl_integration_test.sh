@@ -58,6 +58,38 @@ red()    { printf '\033[0;31m%s\033[0m\n' "$*"; }
 # shellcheck disable=SC2329  # invoked indirectly (available for future tests)
 yellow() { printf '\033[0;33m%s\033[0m\n' "$*"; }
 
+# JWT secret shared between this script and the backend it starts.
+# Test-only value; never a real credential.
+JWT_SECRET="curl-integration-test-secret"
+ADMIN_TOKEN=""
+AUTH_HEADER=()
+
+# base64url-encode stdin without padding.
+b64url() {
+    openssl base64 -A | tr '+/' '-_' | tr -d '=\n'
+}
+
+# Mint an HS256 session JWT for the given subject, role, and session id.
+#   $1 = subject, $2 = role (viewer|operator|admin), $3 = session id
+mint_jwt() {
+    local sub="$1" role="$2" session="$3"
+    local iat exp header payload signature
+    iat=$(date +%s)
+    exp=$((iat + 3600))
+    header=$(printf '{"alg":"HS256","typ":"JWT"}' | b64url)
+    payload=$(printf '{"sub":"%s","role":"%s","iat":%s,"exp":%s,"session_id":"%s","tenant_id":"default"}' \
+        "$sub" "$role" "$iat" "$exp" "$session" | b64url)
+    signature=$(printf '%s.%s' "$header" "$payload" \
+        | openssl dgst -sha256 -hmac "$JWT_SECRET" -binary | b64url)
+    printf '%s.%s.%s' "$header" "$payload" "$signature"
+}
+
+# Attach an admin bearer token to every request once it has been minted.
+use_admin_token() {
+    ADMIN_TOKEN=$(mint_jwt "ci-admin" "admin" "curl-admin-session")
+    AUTH_HEADER=(-H "Authorization: Bearer ${ADMIN_TOKEN}")
+}
+
 start_mockoon_server() {
     local name="$1"
     local data_file="$2"
@@ -140,7 +172,7 @@ run_test() {
     printf "  %-55s " "${name}"
 
     local response
-    response=$(curl -sf "${BACKEND_URL}${url}" 2>&1) || {
+    response=$(curl -sf "${AUTH_HEADER[@]}" "${BACKEND_URL}${url}" 2>&1) || {
         red "FAIL (HTTP error)"
         FAILED=$((FAILED + 1))
         return
@@ -173,8 +205,8 @@ run_post_test() {
     printf "  %-55s " "${name}"
 
     local response
-    response=$(curl -sf -X POST "${BACKEND_URL}${url}" 2>&1) || {
-        red "FAIL (HTTP error)"
+    response=$(curl -sf -X POST "${AUTH_HEADER[@]}" "${BACKEND_URL}${url}" 2>&1) || {
+        red "FAIL (HTTP error): $response"
         FAILED=$((FAILED + 1))
         return
     }
@@ -207,7 +239,7 @@ run_json_post_test() {
     printf "  %-55s " "${name}"
 
     local response
-    response=$(curl -sf -X POST -H "Content-Type: application/json" \
+    response=$(curl -sf -X POST "${AUTH_HEADER[@]}" -H "Content-Type: application/json" \
         -d "$body" "${BACKEND_URL}${url}" 2>&1) || {
         red "FAIL (HTTP error)"
         FAILED=$((FAILED + 1))
@@ -242,7 +274,7 @@ run_put_test() {
     printf "  %-55s " "${name}"
 
     local response
-    response=$(curl -sf -X PUT -H "Content-Type: application/json" \
+    response=$(curl -sf -X PUT "${AUTH_HEADER[@]}" -H "Content-Type: application/json" \
         -d "$body" "${BACKEND_URL}${url}" 2>&1) || {
         red "FAIL (HTTP error)"
         FAILED=$((FAILED + 1))
@@ -280,7 +312,7 @@ run_stub_test() {
     TOTAL=$((TOTAL + 1))
     printf "  %-55s " "${name} (stub)"
 
-    local curl_args=(-s -X "$method")
+    local curl_args=(-s -X "$method" "${AUTH_HEADER[@]}")
     if [ -n "$body" ]; then
         curl_args+=(-H "Content-Type: application/json" -d "$body")
     fi
@@ -317,7 +349,7 @@ run_csv_export_test() {
 
     local header_file body content_type disposition first_line
     header_file=$(mktemp)
-    body=$(curl -sf -D "$header_file" "${BACKEND_URL}${url}" 2>&1) || {
+    body=$(curl -sf "${AUTH_HEADER[@]}" -D "$header_file" "${BACKEND_URL}${url}" 2>&1) || {
         rm -f "$header_file"
         red "FAIL (HTTP error)"
         FAILED=$((FAILED + 1))
@@ -372,11 +404,19 @@ if [ "$NO_MOCKS" = false ]; then
     echo "-------- Starting backend"
     TEST_CONFIG="$(mktemp "${GIT_ROOT}/.test-settings-XXXXXX.toml")"
     export KEYLIME_WEBTOOL_CONFIG="$TEST_CONFIG"
+    # The backend enforces RBAC (SR-003): protected routes require a bearer
+    # token signed with this test secret.
+    export JWT_SECRET
+    export ANONYMOUS_VIEWER=true
     RUST_LOG=info cargo run --quiet &
     BACKEND_PID=$!
 
     wait_for_backend
 fi
+
+# Protected routes require an authenticated caller; mint an admin session
+# for the authenticated requests below.
+use_admin_token
 
 # 3. Run tests
 echo ""
@@ -653,14 +693,88 @@ echo "  -----------------"
 run_stub_test "Export report"         "POST" "/api/compliance/reports/nist-sp-800-155/export?format=pdf"
 echo ""
 
-# -- Auth endpoints (stubs) --
+# -- Auth endpoints --
 echo "  Authentication"
 echo "  --------------"
-run_stub_test "Login"                 "POST" "/api/auth/login"
-run_stub_test "Auth callback"         "POST" "/api/auth/callback" \
+# No OIDC provider is configured in this test setup, so login reports the
+# authentication service as unavailable (SR-001).
+run_stub_test "Login (no IdP configured)"  "POST" "/api/auth/login"
+run_stub_test "Auth callback (bad state)"  "POST" "/api/auth/callback" \
     '{"code":"test","state":"test"}'
-run_stub_test "Refresh token"         "POST" "/api/auth/refresh"
-run_stub_test "Logout"                "POST" "/api/auth/logout"
+# Logout is idempotent: with a token, without a token, or with an unknown
+# session it always succeeds (SR-011).
+run_post_test "Logout"                "/api/auth/logout"
+run_post_test "Logout (idempotent)"   "/api/auth/logout"
+
+# Refresh requires a valid bearer token: without one the request is
+# rejected with 401 (SR-010).
+REFRESH_NO_TOKEN_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+    "${BACKEND_URL}/api/auth/refresh")
+if [ "$REFRESH_NO_TOKEN_STATUS" = "401" ]; then
+    green "  PASS  Refresh without a token is rejected"
+    PASSED=$((PASSED + 1))
+    TOTAL=$((TOTAL + 1))
+else
+    red "    FAIL (refresh without token: ${REFRESH_NO_TOKEN_STATUS})"
+    FAILED=$((FAILED + 1))
+    TOTAL=$((TOTAL + 1))
+fi
+
+# Refresh rotation: a fresh token works and the rotated-out token dies
+# (SR-010). Uses a dedicated session so the admin token above stays valid.
+REFRESH_TOKEN=$(mint_jwt "ci-refresh" "viewer" "curl-refresh-session")
+REFRESH_RESPONSE=$(curl -sf -X POST -H "Authorization: Bearer ${REFRESH_TOKEN}" \
+    "${BACKEND_URL}/api/auth/refresh" 2>&1)
+if [ -n "$REFRESH_RESPONSE" ] \
+    && [ "$(echo "$REFRESH_RESPONSE" | jq -r '.success')" = "true" ] \
+    && [ "$(echo "$REFRESH_RESPONSE" | jq -r '.data.expires_in')" = "900" ]; then
+    green "  PASS  Refresh rotation issues a new 15-minute token"
+    PASSED=$((PASSED + 1))
+    TOTAL=$((TOTAL + 1))
+else
+    red "    FAIL (refresh rotation)"
+    FAILED=$((FAILED + 1))
+    TOTAL=$((TOTAL + 1))
+fi
+ROTATED_TOKEN=$(echo "$REFRESH_RESPONSE" | jq -r '.data.access_token // empty')
+OLD_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${REFRESH_TOKEN}" \
+    "${BACKEND_URL}/api/alerts/summary")
+if [ "$OLD_STATUS" = "401" ]; then
+    green "  PASS  Rotated-out token is rejected"
+    PASSED=$((PASSED + 1))
+    TOTAL=$((TOTAL + 1))
+else
+    red "    FAIL (old token status: ${OLD_STATUS})"
+    FAILED=$((FAILED + 1))
+    TOTAL=$((TOTAL + 1))
+fi
+if [ -n "$ROTATED_TOKEN" ]; then
+    NEW_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${ROTATED_TOKEN}" \
+        "${BACKEND_URL}/api/alerts/summary")
+    if [ "$NEW_STATUS" = "200" ]; then
+        green "  PASS  Refreshed token is accepted"
+        PASSED=$((PASSED + 1))
+        TOTAL=$((TOTAL + 1))
+    else
+        red "    FAIL (new token status: ${NEW_STATUS})"
+        FAILED=$((FAILED + 1))
+        TOTAL=$((TOTAL + 1))
+    fi
+fi
+
+# RBAC enforcement (SR-003): an anonymous caller can read but not mutate.
+ANON_READ_STATUS=$(curl -s -o /dev/null -w '%{http_code}' "${BACKEND_URL}/api/alerts/summary")
+ANON_WRITE_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+    "${BACKEND_URL}/api/agents/d432fbb3-d2f1-4a97-9ef7-75bd81c00000/actions/reactivate")
+if [ "$ANON_READ_STATUS" = "200" ] && [ "$ANON_WRITE_STATUS" = "401" ]; then
+    green "  PASS  Anonymous viewer can read; privileged action gets 401"
+    PASSED=$((PASSED + 1))
+    TOTAL=$((TOTAL + 1))
+else
+    red "    FAIL (read: ${ANON_READ_STATUS}, write: ${ANON_WRITE_STATUS})"
+    FAILED=$((FAILED + 1))
+    TOTAL=$((TOTAL + 1))
+fi
 echo ""
 
 # 4. Summary

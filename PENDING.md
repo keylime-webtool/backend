@@ -1,30 +1,59 @@
+# Keylime Webtool Backend
+
 ## Pending Implementation -- Keylime Webtool Backend
 
-### Current Status: ~73% of route handlers fully implemented (57/78)
+### Current Status: ~77% of route handlers fully implemented (61/78)
 
 Of the 78 HTTP route handlers registered in `src/api/routes.rs`:
 
-- **57 fully implemented**
-- **17 stubs** returning `500 not implemented` (auth, policy CRUD, incidents, alert notifications/thresholds, compliance export)
+- **61 fully implemented** (the 57 previously done plus the 4 auth handlers)
+- **13 stubs** returning `500 not implemented` (policy CRUD, incidents, alert notifications/thresholds, compliance export)
 - **4 placeholders** returning valid JSON with `"status": "not_configured"` (see section 6)
 - **1 WebSocket handler** that is an echo-only skeleton (section 7)
 
 Infrastructure wiring is done: repository traits (#79), SQLite persistence (#80),
-Redis cache, the background observation loop (#87), and the audit recording
-service are all live in `AppState` (`src/state.rs:24-35`) and `main.rs`
-(`src/main.rs:69-121`). The remaining work is auth enforcement,
-repository-layer stubs, and the feature handlers that depend on them.
+Redis cache, the background observation loop (#87), the audit recording
+service, and **OIDC authentication with three-tier RBAC enforcement**
+(SR-001/002/003/010/011) are all live in `AppState` (`src/state.rs`) and
+`main.rs` (`src/main.rs`). The remaining work is repository-layer stubs and
+the feature handlers that depend on them.
 
-Last refreshed: 2026-11-24 (at PR #158; previous refresh was PR #22).
+Last refreshed: 2026-12-02 (auth enforcement landed; previous refresh was
+2026-11-24 at PR #158).
 
 ---
 
 ### 0. Shipped since the last refresh (for context, no action needed)
 
+- **OIDC authentication (SR-001, SR-010)** — full authorization-code flow
+  via the `openidconnect` crate with issuer-based discovery, PKCE S256,
+  single-use CSRF `state`, nonce, and complete ID-token validation (RS256
+  signature via JWKS, `iss`/`aud`/`exp`/nonce): `src/auth/oidc.rs`,
+  `src/auth/pending_auth.rs`, `src/auth/service.rs`,
+  `src/api/handlers/auth.rs`. End-to-end coverage against an in-process
+  mock Keycloak-compatible IdP in `tests/oidc_mock_idp.rs`
+- **Bootstrap role mapping (SR-002, IR-024)** — pure claims→role mapping:
+  authenticated + MFA claim → Admin, authenticated without MFA → Viewer,
+  Operator reserved; MFA decided server-side from the configured claim
+  (`acr = "1"` by default): `src/auth/role_mapping.rs`
+- **RBAC enforcement on every route (SR-003)** — `optional_auth`
+  (anonymous viewer mode, SR-001 amendment) + `require_write` /
+  `require_admin` / `require_export` middleware applied per the SRS
+  permission matrix in `src/api/routes.rs`; role violations return 403 and
+  are recorded in the audit log; anonymous privileged attempts return 401
+- **Short-lived JWT sessions (SR-010)** — 15-minute tokens with
+  `{ sub, role, iat, exp, session_id, tenant_id }`; refresh rotates the
+  session id and revokes the previous one
+- **Server-side session revocation (SR-011)** — `SessionStore` wired into
+  `AppState`; logout revokes and is idempotent; revoked sessions are
+  rejected on every request
+- **Authenticated audit actor** — mutating handlers record the OIDC
+  subject (`sub`) as the audit actor instead of the `"system"` placeholder
+  (background tasks keep `"system"`); login/logout are audited too
 - **Repository abstraction + SQLite backend** (#79, #80) — traits in `src/repository/`,
   SQLite implementations in `src/repository/sqlite/`, selected via `DATABASE_URL`,
   in-memory fallback when unset; schema auto-creates on startup; alert seeding (#93)
-- **Redis cache wired** — via `REDIS_URL` with in-memory fallback (`src/main.rs:90-102`)
+- **Redis cache wired** — via `REDIS_URL` with in-memory fallback (`src/main.rs`)
 - **Background observation loop** (FR-087, #87) — records attestation observations every
   tick plus a 10-tick fleet reconciliation sweep (`src/tasks/observations.rs`)
 - **mTLS client** (#34) — reqwest client built with client identity + CA cert
@@ -43,7 +72,7 @@ Last refreshed: 2026-11-24 (at PR #158; previous refresh was PR #22).
   (`src/audit/service.rs`) owns the chain tip, resumes it from the persisted
   SQLite tip on startup, and records entries from mutating handlers (settings
   updates → `config_change`, alert lifecycle actions → `alert_action`,
-  SSH probes → `integration_check`; actor is `"system"` until SR-001 auth lands).
+  SSH probes → `integration_check`, logins/logouts → `auth_login`/`auth_logout`).
   Known frontend delta (SDD is the contract): `keylime-webtool-frontend` calls
   `GET /audit-log/verify-chain`, `POST /audit-log/export`, and uses
   `from_date`/`to_date`/`per_page` — the backend serves `GET /verify`,
@@ -54,28 +83,44 @@ Last refreshed: 2026-11-24 (at PR #158; previous refresh was PR #22).
 
 ---
 
-### 1. Authentication & Authorization (4 stub handlers + enforcement gap)
+### 1. Authentication & Authorization — SHIPPED
 
-| Handler | File | Requirement |
-|---|---|---|
-| `login()` | `src/api/handlers/auth.rs:10` | SR-001 -- OIDC login flow |
-| `callback()` | `src/api/handlers/auth.rs:30` | SR-001/010 -- Auth code -> JWT |
-| `refresh_token()` | `src/api/handlers/auth.rs:42` | SR-010 -- JWT refresh rotation |
-| `logout()` | `src/api/handlers/auth.rs:48` | SR-011 -- Session revocation |
+The 4 auth handlers, the OIDC client, JWT minting with a real secret,
+session revocation, and route-level RBAC enforcement are all implemented:
 
-Plus 3 TODOs in `src/auth/oidc.rs:19-21` (authorization URL, code exchange, userinfo/role mapping).
+- `POST /api/auth/login` — returns the IdP authorization URL (PKCE + CSRF
+  state); 503 when no provider is configured or discovery failed (SR-001)
+- `POST /api/auth/callback` — validates the single-use state, exchanges the
+  code, validates the ID token (JWKS/RS256/iss/aud/exp/nonce), maps the
+  role server-side, creates the session, mints the JWT
+- `POST /api/auth/refresh` — requires a live bearer token; rotates the
+  session id and revokes the old one (SR-010)
+- `POST /api/auth/logout` — revokes the session; idempotent (SR-011)
 
-**Enforcement gap (SR-001/010/011):** `require_auth`/`require_admin` middleware exists in
-`src/api/middleware.rs` but is never applied to any route group. The only guarded route is
-`/api/integrations/ssh-check/{service_name}` via `require_write`
-(`src/api/routes.rs:211-214`). All other endpoints — including mutating ones like policy
-updates and alert actions — are currently unauthenticated.
+Configuration (env): `JWT_SECRET` (required in release builds; ephemeral
+random dev fallback with a warning) and `OIDC_ISSUER_URL` — the only
+required IdP setting. `OIDC_CLIENT_ID` (default `keylime-dashboard`),
+`OIDC_CLIENT_SECRET` (omit for a public client — PKCE S256 protects the
+code exchange) and `OIDC_REDIRECT_URI` (default
+`http://localhost:5173/auth/callback`) are optional, as are
+`ANONYMOUS_VIEWER` (default `true`), `ROLE_MAPPING` (default
+`bootstrap`) and `OIDC_MFA_CLAIM`/`OIDC_MFA_VALUES` (default `acr`/`1`).
+See `README.md` for details.
 
-Related blockers:
+Enforcement (SR-003 matrix) in `src/api/routes.rs`:
+read-only GET routes use `optional_auth` (anonymous Viewer when
+`anonymous_viewer = true`, 401 in strict mode); policy CRUD/rollback/
+approve, alert thresholds, incident rollback, and TPM key material
+(raw agent data, PEM/DER certificate downloads) are Admin-only; agent
+actions, bulk operations, alert lifecycle, settings updates, SSH probes,
+and report exports are Operator+.
 
-- JWT secret is hardcoded to `b"placeholder"` (`src/api/middleware.rs:19-20`, TODO: get secret from app state)
-- `SessionStore` (`src/auth/session.rs`) is fully implemented but wired nowhere —
-  `src/api/middleware.rs:23` still has the TODO for session revocation checking
+Follow-ups (tracked in section 9):
+- WebSocket auth-on-connect (currently `optional_auth` on connect only)
+- Group-based role mapping (`role_mapping = "groups"`)
+- Rate limiting per SR-029
+- Re-discovery of the OIDC provider without a restart when discovery
+  failed at boot
 
 ---
 
@@ -234,11 +279,10 @@ connections, <100ms p99) and NFR-021 (real-time UI updates).
 
 ### Suggested Implementation Order
 
-1. **AuthN/AuthZ enforcement** — real JWT secret + apply `require_auth`/RBAC middleware
-   to route groups (SR-001/010/011). Every mutating endpoint is currently unguarded;
-   this gates all write-path features below
-2. **OIDC login flow** — implement `src/auth/oidc.rs` + the 4 auth handlers, wire
-   `SessionStore` for revocation (SR-011)
+1. ~~**AuthN/AuthZ enforcement**~~ — **DONE**: real JWT secret + RBAC middleware
+   on all route groups (SR-001/010/011)
+2. ~~**OIDC login flow**~~ — **DONE**: `src/auth/oidc.rs` + the 4 auth handlers,
+   `SessionStore` wired for revocation (SR-011), mock-IdP integration tests
 3. **Policy repository versioning** — `list_versions`/`diff`/`rollback` in both repo
    backends, then the 7 policy handlers with Keylime write-through (FR-034/035/039)
 4. **Automatic alert generation** — extend the observation loop to raise/resolve
@@ -248,9 +292,12 @@ connections, <100ms p99) and NFR-021 (real-time UI updates).
 6. **Incident correlation** — repository `correlate_incidents`/`get_incident`/`get_pipeline`,
    a writer for the `correlated_incidents` table, then the 3 incident handlers
    (FR-026/027/028)
-7. **WebSocket event streaming** — auth, subscriptions, heartbeat; includes alert push
+7. **WebSocket event streaming** — auth-on-connect, subscriptions, heartbeat; includes alert push
    (NFR-005/021)
 8. **Remaining stubs & placeholders** — compliance export (FR-060), `database_metrics`
    (FR-065), durable backends / revocation channels / SIEM status (FR-058/046/063)
-9. **Routes & infra polish** — `/metrics`, CORS/tracing/rate limiting, TimescaleDB
-   decision, HSM/Vault key support
+9. **Auth follow-ups** — WebSocket auth-on-connect, group-based role mapping
+   (`role_mapping = "groups"`), rate limiting (SR-029), OIDC re-discovery
+   without restart
+10. **Routes & infra polish** — `/metrics`, CORS/tracing/rate limiting, TimescaleDB
+    decision, HSM/Vault key support
