@@ -2,11 +2,13 @@
 
 ## Pending Implementation -- Keylime Webtool Backend
 
-### Current Status: ~77% of route handlers fully implemented (61/78)
+### Current Status: ~78% of route handlers fully implemented (62/80)
 
-Of the 78 HTTP route handlers registered in `src/api/routes.rs`:
+Of the 80 HTTP route handlers registered in `src/api/routes.rs`:
 
-- **61 fully implemented** (the 57 previously done plus the 4 auth handlers)
+- **62 fully implemented** (the 57 previously done plus the 4 auth handlers
+  and the newer settings/integration routes; the demo-login endpoint was
+  removed once the frontend dropped the affordance)
 - **13 stubs** returning `500 not implemented` (policy CRUD, incidents, alert notifications/thresholds, compliance export)
 - **4 placeholders** returning valid JSON with `"status": "not_configured"` (see section 6)
 - **1 WebSocket handler** that is an echo-only skeleton (section 7)
@@ -18,8 +20,8 @@ service, and **OIDC authentication with three-tier RBAC enforcement**
 `main.rs` (`src/main.rs`). The remaining work is repository-layer stubs and
 the feature handlers that depend on them.
 
-Last refreshed: 2026-12-02 (auth enforcement landed; previous refresh was
-2026-11-24 at PR #158).
+Last refreshed: 2026-12-02 (auth enforcement + `prompt=login` re-login fix
+landed; previous refresh was 2026-11-24 at PR #158).
 
 ---
 
@@ -31,7 +33,10 @@ Last refreshed: 2026-12-02 (auth enforcement landed; previous refresh was
   signature via JWKS, `iss`/`aud`/`exp`/nonce): `src/auth/oidc.rs`,
   `src/auth/pending_auth.rs`, `src/auth/service.rs`,
   `src/api/handlers/auth.rs`. End-to-end coverage against an in-process
-  mock Keycloak-compatible IdP in `tests/oidc_mock_idp.rs`
+  mock Keycloak-compatible IdP in `tests/oidc_mock_idp.rs`. Every
+  authorization request carries `prompt=login`, so an IdP SSO session
+  cookie cannot silently downgrade the login to `acr=0` (Viewer) on
+  re-login
 - **Bootstrap role mapping (SR-002, IR-024)** — pure claims→role mapping:
   authenticated + MFA claim → Admin, authenticated without MFA → Viewer,
   Operator reserved; MFA decided server-side from the configured claim
@@ -131,8 +136,8 @@ against `AlertRepository` (SQLite with `seed_if_empty`, or in-memory). Remaining
 
 | Handler | File | Requirement |
 |---|---|---|
-| `list_notifications()` | `src/api/handlers/alerts.rs:155` | FR-009 -- in-app notification bell with badge count |
-| `update_thresholds()` | `src/api/handlers/alerts.rs:171` | FR-011 -- configurable alert thresholds (Admin only) |
+| `list_notifications()` | `src/api/handlers/alerts.rs:182` | FR-009 -- in-app notification bell with badge count |
+| `update_thresholds()` | `src/api/handlers/alerts.rs:197` | FR-011 -- configurable alert thresholds (Admin only) |
 
 #### Pending: Automatic alert generation for down systems
 
@@ -182,13 +187,13 @@ themselves have no persistence (blocked by `update_thresholds` stub above).
 
 | Handler | File | Requirement |
 |---|---|---|
-| `create_policy()` | `src/api/handlers/policies.rs:147` | FR-034 |
-| `update_policy()` | `src/api/handlers/policies.rs:160` | FR-034/039 |
-| `delete_policy()` | `src/api/handlers/policies.rs:165` | Admin only |
-| `list_versions()` | `src/api/handlers/policies.rs:170` | FR-035 -- version history |
-| `diff_versions()` | `src/api/handlers/policies.rs:175` | FR-035 -- version diff |
-| `rollback_policy()` | `src/api/handlers/policies.rs:182` | FR-035 -- rollback |
-| `approve_change()` | `src/api/handlers/policies.rs:243` | FR-039 -- two-person approval |
+| `create_policy()` | `src/api/handlers/policies.rs:144` | FR-034 |
+| `update_policy()` | `src/api/handlers/policies.rs:156` | FR-034/039 |
+| `delete_policy()` | `src/api/handlers/policies.rs:164` | Admin only |
+| `list_versions()` | `src/api/handlers/policies.rs:169` | FR-035 -- version history |
+| `diff_versions()` | `src/api/handlers/policies.rs:174` | FR-035 -- version diff |
+| `rollback_policy()` | `src/api/handlers/policies.rs:179` | FR-035 -- rollback |
+| `approve_change()` | `src/api/handlers/policies.rs:242` | FR-039 -- two-person approval |
 
 Implemented and working: `list_policies`, `get_policy`, `assignment_matrix` (FR-037),
 and `impact_analysis` (FR-038, `policies.rs:186`).
@@ -197,9 +202,9 @@ and `impact_analysis` (FR-038, `policies.rs:186`).
 
 | Repository method | In-memory | SQLite |
 |---|---|---|
-| `list_versions()` | `src/repository/policy.rs:97` | `src/repository/sqlite/policy.rs:178` |
-| `diff()` | `src/repository/policy.rs:101` | `src/repository/sqlite/policy.rs:182` |
-| `rollback()` | `src/repository/policy.rs:105` | `src/repository/sqlite/policy.rs:186` |
+| `list_versions()` | `src/repository/policy.rs:96` | `src/repository/sqlite/policy.rs:177` |
+| `diff()` | `src/repository/policy.rs:100` | `src/repository/sqlite/policy.rs:181` |
+| `rollback()` | `src/repository/policy.rs:104` | `src/repository/sqlite/policy.rs:185` |
 
 Note: these handlers also need to write through to Keylime (`POST/PUT/DELETE` on
 `/v2/allowlists/` and `/v2/mbpolicies/`), not just the local repository, to have real effect.
@@ -210,15 +215,15 @@ Note: these handlers also need to write through to Keylime (`POST/PUT/DELETE` on
 
 | Handler | File | Requirement |
 |---|---|---|
-| `list_incidents()` | `src/api/handlers/attestations.rs:299` | FR-026/027 -- correlated incidents |
-| `get_incident()` | `src/api/handlers/attestations.rs:306` | FR-027 -- root cause detail |
-| `rollback_from_incident()` | `src/api/handlers/attestations.rs:311` | FR-028 -- one-click rollback |
+| `list_incidents()` | `src/api/handlers/attestations.rs:298` | FR-026/027 -- correlated incidents |
+| `get_incident()` | `src/api/handlers/attestations.rs:303` | FR-027 -- root cause detail |
+| `rollback_from_incident()` | `src/api/handlers/attestations.rs:310` | FR-028 -- one-click rollback |
 
 Repository-layer state (blocks the handlers above):
 
-- **In-memory** (`src/repository/attestation.rs`): `get_pipeline` (:206),
-  `correlate_incidents` (:223), and `get_incident` (:227) are all stubs
-- **SQLite** (`src/repository/sqlite/attestation.rs`): `get_pipeline` (:141) is a stub;
+- **In-memory** (`src/repository/attestation.rs`): `get_pipeline` (:205),
+  `correlate_incidents` (:222), and `get_incident` (:226) are all stubs
+- **SQLite** (`src/repository/sqlite/attestation.rs`): `get_pipeline` (:140) is a stub;
   `correlate_incidents` (:161) and `get_incident` (:169) read from the
   `correlated_incidents` table — but nothing ever writes to that table, since no
   correlation engine exists yet
@@ -229,7 +234,7 @@ Repository-layer state (blocks the handlers above):
 
 | Handler | File | Requirement |
 |---|---|---|
-| `export_report()` | `src/api/handlers/compliance.rs:126` | FR-060 -- PDF/CSV export |
+| `export_report()` | `src/api/handlers/compliance.rs:122` | FR-060 -- PDF/CSV export |
 
 ---
 
@@ -237,13 +242,13 @@ Repository-layer state (blocks the handlers above):
 
 These return valid JSON with placeholder data:
 
-- `database_metrics()` -- `src/api/handlers/performance.rs:89-98` (FR-065 -- DB pool
+- `database_metrics()` -- `src/api/handlers/performance.rs:89` (FR-065 -- DB pool
   monitoring; reports zeroed metrics until a real pool is observed)
-- `durable_backends()` -- `src/api/handlers/integrations.rs:166-177` (FR-058). Note the
+- `durable_backends()` -- `src/api/handlers/integrations.rs:203` (FR-058). Note the
   response content is stale: it reports Redis as "integration pending" although the Redis
   cache is wired via `REDIS_URL`
-- `revocation_channels()` -- `src/api/handlers/integrations.rs:180-194` (FR-046)
-- `siem_status()` -- `src/api/handlers/integrations.rs:197-203` (FR-063)
+- `revocation_channels()` -- `src/api/handlers/integrations.rs:217` (FR-046)
+- `siem_status()` -- `src/api/handlers/integrations.rs:234` (FR-063)
 
 ---
 
@@ -263,8 +268,8 @@ connections, <100ms p99) and NFR-021 (real-time UI updates).
 
 ### 8. Routes & Infrastructure TODOs
 
-- **Prometheus `/metrics` endpoint** -- TODO at `src/api/routes.rs:17` (FR-063)
-- **CORS / tracing / rate-limiting layers** -- TODO at `src/api/routes.rs:18`
+- **Prometheus `/metrics` endpoint** -- TODO at `src/api/routes.rs:25` (FR-063)
+- **CORS / tracing / rate-limiting layers** -- TODO at `src/api/routes.rs:26`
 - **TimescaleDB** (FR-058 durable attestation backend) — SQLite has effectively replaced
   TimescaleDB as the persistence backend (#80). What remains true: `src/storage/db.rs`
   (PgPool wrapper) is now dead code — referenced nowhere outside `src/storage/` — and the
