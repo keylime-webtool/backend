@@ -1,6 +1,8 @@
+use std::net::SocketAddr;
 use std::time::Instant;
 
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::StatusCode;
 use axum::Extension;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,10 @@ use crate::auth::rbac::Permission;
 use crate::auth::service::AuthIdentity;
 use crate::error::{AppError, AppResult};
 use crate::models::kpi::{ServiceHealth, ServiceStatus};
+use crate::models::notification::NotificationSourceChannel;
+use crate::services::notification_ingest::{
+    ingest_envelope, parse_envelope, parse_notification_msg,
+};
 use crate::state::AppState;
 
 /// SSH reachability probe result (FR-086).
@@ -213,21 +219,92 @@ pub async fn durable_backends() -> AppResult<Json<ApiResponse<serde_json::Value>
     }))))
 }
 
-/// GET /api/integrations/revocation-channels -- Revocation channel monitoring (FR-046).
-pub async fn revocation_channels() -> AppResult<Json<ApiResponse<Vec<serde_json::Value>>>> {
-    // Return configured revocation channels (none yet)
-    Ok(Json(ApiResponse::ok(vec![
-        serde_json::json!({
-            "name": "zeromq",
-            "status": "not_configured",
-            "protocol": "ZeroMQ PUB/SUB",
-        }),
-        serde_json::json!({
-            "name": "webhook",
-            "status": "not_configured",
-            "protocol": "HTTPS POST",
-        }),
-    ])))
+/// GET /api/integrations/revocation-channels -- Revocation channel
+/// monitoring (FR-046). Reports live ZeroMQ subscriber health and
+/// webhook receiver configuration.
+pub async fn revocation_channels(
+    State(state): State<AppState>,
+) -> AppResult<Json<ApiResponse<Vec<serde_json::Value>>>> {
+    let config = state.notifications();
+
+    let zmq_health = state.zmq_health().read().unwrap().clone();
+    let zmq_status = if !config.enabled {
+        "not_configured"
+    } else if zmq_health.connected {
+        "connected"
+    } else {
+        "disconnected"
+    };
+    let mut zmq_entry = serde_json::json!({
+        "name": "zeromq",
+        "status": zmq_status,
+        "protocol": "ZeroMQ PUB/SUB",
+        "url": config.zeromq_url,
+    });
+    if let Some(ref error) = zmq_health.last_error {
+        zmq_entry["last_error"] = serde_json::json!(error);
+    }
+
+    let webhook_entry = serde_json::json!({
+        "name": "webhook",
+        "status": if config.webhook_receiver_enabled {
+            "configured"
+        } else {
+            "not_configured"
+        },
+        "protocol": "HTTPS POST",
+        "endpoint": "/api/integrations/notifications/revocation",
+    });
+
+    Ok(Json(ApiResponse::ok(vec![zmq_entry, webhook_entry])))
+}
+
+/// POST /api/integrations/notifications/revocation -- Keylime
+/// verifier webhook receiver (FR-097).
+///
+/// The body must parse as the revocation envelope
+/// `{"msg": "...", "signature": "..."}` — anything else is a 400 so
+/// misconfigured senders surface immediately. Valid envelopes get a
+/// 202 right away and are processed asynchronously: the verifier only
+/// treats 200/202 as success and retries otherwise, and SR-031
+/// signature rejections must never be surfaced as HTTP errors.
+pub async fn receive_revocation_webhook(
+    State(state): State<AppState>,
+    ConnectInfo(source_addr): ConnectInfo<SocketAddr>,
+    body: String,
+) -> AppResult<StatusCode> {
+    // Structural validation only; signature verification (SR-031)
+    // happens in the async pipeline. Both the outer envelope and the
+    // inner msg must carry their required fields so misconfigured
+    // senders fail fast with a 400.
+    let envelope = parse_envelope(&body).map_err(|e| AppError::BadRequest(e.to_string()))?;
+    parse_notification_msg(&envelope.msg, "").map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    record_revocation_receipt(&state, source_addr).await;
+
+    let raw = body.clone();
+    tokio::spawn(async move {
+        ingest_envelope(&state, &raw, NotificationSourceChannel::Webhook).await;
+    });
+
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Append the `notification_received` audit entry attributing the
+/// delivery to the verifier's source address (SDD 3.5.5).
+async fn record_revocation_receipt(state: &AppState, source_addr: SocketAddr) {
+    let params = AuditEntryParams {
+        severity: AuditSeverity::Info,
+        actor: "keylime-verifier",
+        action: "notification_received",
+        resource: "revocation-channel/webhook",
+        source_ip: &source_addr.ip().to_string(),
+        user_agent: None,
+        result: "ACCEPTED",
+    };
+    if let Err(e) = state.audit.record(params).await {
+        tracing::warn!("failed to audit webhook notification receipt: {e}");
+    }
 }
 
 /// GET /api/integrations/siem -- SIEM integration status (FR-063).
@@ -467,6 +544,193 @@ mod tests {
             .await
             .unwrap();
         assert!(entries.is_empty());
+    }
+
+    fn webhook_state() -> AppState {
+        let config = crate::config::KeylimeConfig {
+            verifier_url: "http://localhost:3000".into(),
+            registrar_url: "http://localhost:3001".into(),
+            mtls: None,
+            timeout_secs: 5,
+            observation_interval_secs: 30,
+            circuit_breaker: Default::default(),
+        };
+        let client = crate::keylime::client::KeylimeClient::new(config).unwrap();
+        let repos = Repositories::in_memory();
+        AppState::new(
+            client,
+            repos.alert,
+            repos.attestation,
+            repos.policy,
+            repos.audit,
+            Arc::new(InMemoryCacheBackend::new()),
+            None,
+            false,
+        )
+        .with_notification_repo(repos.notification)
+        .with_notifications(
+            // Dev escape hatch so the async pipeline accepts the
+            // unsigned sample envelope.
+            crate::config::NotificationsConfig {
+                allow_unsigned: true,
+                ..Default::default()
+            },
+            None,
+        )
+    }
+
+    fn valid_webhook_body() -> String {
+        serde_json::to_string(&serde_json::json!({
+            "msg": serde_json::to_string(&serde_json::json!({
+                "type": "revocation",
+                "agent_id": "agent-webhook-test",
+                "event_time": "Thu Dec  3 11:00:00 2026",
+                "event_id": "qoute_validation.quote_validation",
+                "severity_label": "critical",
+                "context": {"message": "quote validation failed"},
+            })).unwrap(),
+            "signature": "",
+        }))
+        .unwrap()
+    }
+
+    fn webhook_source_addr() -> ConnectInfo<SocketAddr> {
+        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 44444)))
+    }
+
+    #[tokio::test]
+    async fn webhook_receiver_accepts_valid_envelope_with_202() {
+        let state = webhook_state();
+        let status =
+            receive_revocation_webhook(State(state), webhook_source_addr(), valid_webhook_body())
+                .await
+                .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn webhook_receiver_rejects_malformed_json_with_400() {
+        let state = webhook_state();
+        let result =
+            receive_revocation_webhook(State(state), webhook_source_addr(), "not json".into())
+                .await;
+        assert!(matches!(result, Err(AppError::BadRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn webhook_receiver_rejects_missing_fields_with_400() {
+        let state = webhook_state();
+        for body in [
+            r#"{"msg": "x"}"#,
+            r#"{"signature": "x"}"#,
+            r#"{}"#,
+            r#"{"msg": 42, "signature": "x"}"#,
+        ] {
+            let result = receive_revocation_webhook(
+                State(state.clone()),
+                webhook_source_addr(),
+                body.into(),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(AppError::BadRequest(_))),
+                "body {body} must be rejected with 400"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_receiver_rejects_invalid_inner_msg_with_400() {
+        let state = webhook_state();
+        let body = serde_json::to_string(&serde_json::json!({
+            "msg": "{\"type\": \"bogus\", \"agent_id\": \"a\"}",
+            "signature": "",
+        }))
+        .unwrap();
+        let result = receive_revocation_webhook(State(state), webhook_source_addr(), body).await;
+        assert!(matches!(result, Err(AppError::BadRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn webhook_processing_is_spawned_and_record_appears() {
+        use crate::models::notification::NotificationFilter;
+
+        let state = webhook_state();
+        let status = receive_revocation_webhook(
+            State(state.clone()),
+            webhook_source_addr(),
+            valid_webhook_body(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        // The pipeline runs in a spawned task; poll with a deadline
+        // until the record lands.
+        let mut received = false;
+        for _ in 0..100 {
+            let records = state
+                .notification_repo
+                .list(&NotificationFilter {
+                    agent_id: Some("agent-webhook-test".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if records.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            } else {
+                assert_eq!(
+                    records[0].source_channel,
+                    crate::models::notification::NotificationSourceChannel::Webhook
+                );
+                received = true;
+                break;
+            }
+        }
+        assert!(received, "spawned ingestion should persist the record");
+    }
+
+    #[tokio::test]
+    async fn revocation_channels_reflects_disabled_state() {
+        let state = webhook_state();
+        let response = revocation_channels(State(state)).await.unwrap();
+        let channels = response.0.data.unwrap();
+
+        assert_eq!(channels[0]["name"], "zeromq");
+        // In-memory test state never connects a subscriber.
+        assert_eq!(channels[0]["status"], "disconnected");
+        assert_eq!(channels[1]["name"], "webhook");
+        assert_eq!(channels[1]["status"], "configured");
+        assert_eq!(
+            channels[1]["endpoint"],
+            "/api/integrations/notifications/revocation"
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_channels_reports_zeromq_connection_and_error() {
+        let state = webhook_state();
+        {
+            let handle = state.zmq_health();
+            let mut health = handle.write().unwrap();
+            health.connected = true;
+        }
+        let response = revocation_channels(State(state.clone())).await.unwrap();
+        let channels = response.0.data.unwrap();
+        assert_eq!(channels[0]["status"], "connected");
+        assert!(channels[0].get("last_error").is_none());
+
+        {
+            let handle = state.zmq_health();
+            let mut health = handle.write().unwrap();
+            health.connected = false;
+            health.last_error = Some("connect timeout".into());
+        }
+        let response = revocation_channels(State(state)).await.unwrap();
+        let channels = response.0.data.unwrap();
+        assert_eq!(channels[0]["status"], "disconnected");
+        assert_eq!(channels[0]["last_error"], "connect timeout");
     }
 
     fn test_state_with_ssh() -> AppState {

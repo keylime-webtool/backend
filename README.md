@@ -166,6 +166,11 @@ curl http://localhost:8080/api/compliance/reports/nist-sp-800-155 | jq
 curl http://localhost:8080/api/integrations/durable | jq
 curl http://localhost:8080/api/integrations/revocation-channels | jq
 curl http://localhost:8080/api/integrations/siem | jq
+# Revocation webhook receiver (FR-097): the Keylime verifier POSTs
+# signed envelopes here; 202 = accepted (async processing), 400 = malformed.
+# curl -X POST -H "Content-Type: application/json" \
+#   -d @test-data/notification-samples/envelope-1.json \
+#   http://localhost:8080/api/integrations/notifications/revocation
 # SSH reachability probe (requires Operator+ role, SSH must be enabled in config)
 # curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/integrations/ssh-check/verifier | jq
 # curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/integrations/ssh-check/registrar | jq
@@ -193,7 +198,11 @@ curl http://localhost:8080/api/alerts/a0000001-0000-4000-8000-000000000001 | jq
 #   http://localhost:8080/api/alerts/a0000001-0000-4000-8000-000000000005/resolve | jq
 # curl -X POST -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/alerts/a0000001-0000-4000-8000-000000000003/dismiss | jq
 # curl -X POST -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/alerts/a0000001-0000-4000-8000-000000000001/escalate | jq
-curl http://localhost:8080/api/alerts/notifications | jq                    # stub
+curl http://localhost:8080/api/alerts/notifications | jq                    # in-app bell (FR-009)
+curl "http://localhost:8080/api/alerts/notifications?severity=critical" | jq
+# Mark read (Operator+):
+# curl -X PUT -H "Authorization: Bearer $TOKEN" \
+#   http://localhost:8080/api/alerts/notifications/<notification-id>/read | jq
 # curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \  # Admin only (stub)
 #   -d '{"attestation_success_rate":0.95,"cert_expiry_days":30}' \
 #   http://localhost:8080/api/alerts/thresholds | jq
@@ -261,7 +270,12 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/auth/re
 curl -X POST -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/auth/logout | jq
 
 # WebSocket (real-time events -- use websocat or similar tool)
-# websocat ws://localhost:8080/ws/events
+# The upgrade REQUIRES a session token and a channel subscription
+# (FR-100): browsers cannot send Authorization headers on an upgrade,
+# so the token travels as a query parameter. Either pre-subscribe via
+# ?channel= or send {"action":"subscribe","channel":"..."} as the
+# first message. Server frames follow {"type":"<event>","data":{...}}.
+# websocat "ws://localhost:8080/ws/events?token=$TOKEN&channel=notifications"
 ```
 
 The backend reads `KEYLIME_VERIFIER_URL` and `KEYLIME_REGISTRAR_URL` environment variables (defaulting to `http://localhost:3000` and `http://localhost:3001`).
@@ -455,7 +469,114 @@ JWTs carry `{ sub, role, iat, exp, session_id, tenant_id }` with a
 15-minute lifetime (SR-010). `tenant_id` is the single default tenant
 until multi-tenancy lands (Phase 3).
 
+## Notification Ingestion (FR-096/097/100, SR-031)
+
+The backend consumes Keylime revocation notifications from two inbound
+channels and turns them into in-app notifications, alerts, KPI counts,
+and live WebSocket events:
+
+```text
+Keylime verifier ──ZeroMQ PUB (tcp://127.0.0.1:8992)──┐
+                                                       ├─→ ingest pipeline:
+Keylime verifier ──POST /api/integrations/             │    parse → RSA verify (SR-031)
+  notifications/revocation (webhook, 202)──────────────┘    → dedup → persist
+                                                             → alert (FR-098)
+                                                             → WS notification.created
+```
+
+- **Webhook** (`POST /api/integrations/notifications/revocation`): the
+  verifier POSTs the envelope `{"msg": "...", "signature": "..."}`;
+  the backend answers `202` immediately and processes asynchronously
+  (the verifier retries on anything but 200/202, so SR-031
+  rejections are never surfaced as HTTP errors). Malformed bodies get
+  `400`.
+- **ZeroMQ**: a SUB socket connects to the verifier's revocation PUB
+  socket, reconnecting with backoff; peer disconnects are detected
+  via the socket monitor and reported in
+  `GET /api/integrations/revocation-channels` (FR-046).
+- **SR-031**: every envelope's RSASSA-PKCS1-v1_5/SHA-256 signature is
+  verified over the exact `msg` bytes against the configured
+  revocation certificate. Rejected envelopes are *not* persisted,
+  generate no alert, produce a CRITICAL
+  `NOTIFICATION_SIGNATURE_REJECTED` audit entry, and land in a bounded
+  in-memory quarantine ring for forensics.
+- **Dedup** (FR-096): `sha256(agent_id|type|event_id|event_time)` —
+  the same envelope via both channels yields one record.
+- **Severity mapping** (FR-098): `info|notice → info`,
+  `warning|error → warning`, `critical|alert|emergency → critical`;
+  unknown labels fall back to `warning`; admin overrides via the
+  `[notifications.severity_overrides]` settings table.
+- **Alerts**: `revocation → attestation_failure`,
+  `comm_error → agent_unresponsive`, both `new` state, source
+  `keylime-notification`.
+
+Implementation notes: the ZeroMQ subscriber uses the pure-Rust,
+tokio-native `zeromq` crate (no libzmq C dependency), and SR-031
+verification uses the `rsa` crate with RSASSA-PKCS1-v1_5/SHA-256 —
+the exact scheme of upstream keylime `crypto.py rsa_sign/rsa_verify`.
+
+### Configuration
+
+| Variable | Default | Description |
+|---|---|---|
+| `NOTIFICATIONS_ENABLED` | `true` | Master switch for ingestion (both channels). |
+| `NOTIFICATIONS_ZEROMQ_URL` | `tcp://127.0.0.1:8992` | Verifier ZeroMQ PUB endpoint to subscribe to. |
+| `NOTIFICATIONS_REVOCATION_CERT` | unset | PEM file (X.509 cert or public key) with the RSA public key envelopes must be signed with (SR-031). **Without it, every envelope is rejected.** |
+| `NOTIFICATIONS_WEBHOOK_RECEIVER_ENABLED` | `true` | Serve the webhook receiver route (FR-097). |
+| `NOTIFICATIONS_ALLOW_UNSIGNED` | `false` | Dev-only escape hatch (SR-031): accept unsigned envelopes, marked `signature_valid: false`. A startup warning is logged. |
+
+The same keys can be persisted in the settings file's
+`[notifications]` section (with `severity_overrides` as a nested
+table); environment variables fill whatever the file leaves unset.
+
+### Testing with mocks
+
+Mockoon cannot push (no ZeroMQ, no outbound POSTs), so notification
+testing uses locally generated, pre-signed fixtures — **never
+committed** (a private key in git, even a test one, trips secret
+scanners):
+
+```bash
+# 1. One-time: generate the dev keypair + signed sample envelopes
+#    (test-data/revocation_{key,cert}.pem, test-data/notification-samples/)
+bash test-data/generate_notification_fixtures.sh
+
+# 2. Start the backend with SR-031 verification wired to that cert
+NOTIFICATIONS_REVOCATION_CERT=test-data/revocation_cert.pem \
+KEYLIME_VERIFIER_URL=http://localhost:3000 \
+KEYLIME_REGISTRAR_URL=http://localhost:3001 \
+DATABASE_URL=sqlite://./keylime-dev.db \
+RUST_LOG=info cargo run
+
+# 3a. Feed the webhook channel (hand-replay):
+curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+  -H "Content-Type: application/json" \
+  -d @test-data/notification-samples/envelope-1.json \
+  http://localhost:8080/api/integrations/notifications/revocation
+#    → 202
+
+# 3b. Or feed the live ZeroMQ channel (publishes all three samples in
+#     rotation; replays are deduplicated):
+PUBLISH_INTERVAL_SECS=2 cargo run --example revocation_publisher
+```
+
+Then verify: `GET /api/alerts/notifications` lists the records,
+`GET /api/kpis` counts them in `revocation_events_24h`, and a WS
+client subscribed to the `notifications` channel receives
+`{"type":"notification.created","data":{...}}` frames live (the bus
+does **not** replay history — hydrate from the list endpoint on
+connect). The curl integration suite covers the whole flow:
+
+```bash
+bash tests/curl_integration_test.sh   # includes the notification section
+```
+
+If notifications are rejected, check
+`GET /api/audit-log?action=NOTIFICATION_SIGNATURE_REJECTED` — a
+missing/mismatched `NOTIFICATIONS_REVOCATION_CERT` is the usual cause.
+
 ## SQLite Database
+
 
 The backend supports SQLite as a lightweight database for development and testing, controlled by the `DATABASE_URL` environment variable. When unset, in-memory repositories are used (no database).
 
@@ -467,7 +588,7 @@ DATABASE_URL=sqlite::memory: cargo run
 DATABASE_URL=sqlite://./keylime-dev.db cargo run
 ```
 
-SQLite stores alerts, policies, policy changes, audit entries, attestation results, and correlated incidents. The schema is auto-created on startup (`CREATE TABLE IF NOT EXISTS`).
+SQLite stores alerts, notifications, policies, policy changes, audit entries, attestation results, and correlated incidents. The schema is auto-created on startup (`CREATE TABLE IF NOT EXISTS`).
 
 When mock data seeding is enabled via the settings file (`seed_mock_data = true`), the alerts table is populated with sample data on first run.
 

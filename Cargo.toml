@@ -46,6 +46,13 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 x509-parser = { version = "0.16", features = ["verify"] }
 base64 = "0.22"
 
+# Revocation notification ingestion (FR-096/097): ZeroMQ SUB socket for the
+# verifier's revocation channel (SR-031 RSA signature verification uses rsa).
+zeromq = { version = "0.7", default-features = false, features = ["tokio-runtime", "tcp-transport"] }
+rsa = { version = "0.9", features = ["sha2"] }
+# Drains the zeromq socket monitor stream (peer disconnect detection).
+futures = "0.3"
+
 # Repository abstraction
 async-trait = "0.1"
 dashmap = "6"
@@ -95,7 +102,7 @@ tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.12", features = ["json"] }
 rcgen = "0.13"
 time = "0.3"
-rsa = { version = "0.9", features = ["sha2"] }
-base64 = "0.22"
 serde_json = "1"
 jsonwebtoken = "9"
+tokio-tungstenite = "0.24"
+futures-util = "0.3"

@@ -401,6 +401,14 @@ if [ "$NO_MOCKS" = false ]; then
     cd "$GIT_ROOT"
     cargo build --quiet 2>&1
 
+    # Notification fixtures are LOCAL-ONLY (a committed private key,
+    # even a test one, trips secret scanners). Generate when absent so
+    # the webhook receiver tests can verify real signatures (SR-031).
+    if [ ! -f "${GIT_ROOT}/test-data/notification-samples/envelope-1.json" ]; then
+        echo "-------- Generating notification fixtures (local-only)"
+        bash "${GIT_ROOT}/test-data/generate_notification_fixtures.sh"
+    fi
+
     echo "-------- Starting backend"
     TEST_CONFIG="$(mktemp "${GIT_ROOT}/.test-settings-XXXXXX.toml")"
     export KEYLIME_WEBTOOL_CONFIG="$TEST_CONFIG"
@@ -408,6 +416,8 @@ if [ "$NO_MOCKS" = false ]; then
     # token signed with this test secret.
     export JWT_SECRET
     export ANONYMOUS_VIEWER=true
+    # SR-031: verify webhook envelope signatures against the fixture key.
+    export NOTIFICATIONS_REVOCATION_CERT="${GIT_ROOT}/test-data/revocation_cert.pem"
     RUST_LOG=info cargo run --quiet &
     BACKEND_PID=$!
 
@@ -619,9 +629,133 @@ run_json_post_test "Resolve alert" \
     "/api/alerts/${ALERT_INVESTIGATING}/resolve" '{}'
 run_post_test "Dismiss alert"               "/api/alerts/${ALERT_ACKED}/dismiss"
 run_post_test "Escalate alert"              "/api/alerts/${ALERT_NEW}/escalate"
-run_stub_test "Alert notifications"  "GET"  "/api/alerts/notifications"
+run_test "Alert notifications list"         "/api/alerts/notifications"
 run_stub_test "Update thresholds"    "PUT"  "/api/alerts/thresholds" \
     '{"attestation_success_rate":0.95}'
+echo ""
+
+# -- Notification ingestion (FR-009/096/097/098/100) --
+echo "  Notifications"
+echo "  -------------"
+if [ "$NO_MOCKS" = false ]; then
+    # POST a body to the webhook receiver and compare the HTTP status.
+    webhook_status_check() {
+        local name="$1" body="$2" expected="$3"
+        TOTAL=$((TOTAL + 1))
+        printf "  %-55s " "$name"
+        local status
+        status=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+            -H "Content-Type: application/json" -d "$body" \
+            "${BACKEND_URL}/api/integrations/notifications/revocation")
+        if [ "$status" = "$expected" ]; then
+            green "PASS"
+            PASSED=$((PASSED + 1))
+        else
+            red "FAIL (expected HTTP ${expected}, got ${status})"
+            FAILED=$((FAILED + 1))
+        fi
+    }
+
+    # Poll the list endpoint until total_items reaches the expected
+    # count (ingestion runs in a spawned task).
+    poll_notification_count() {
+        local expected="$1"
+        local count=""
+        for _ in $(seq 1 50); do
+            count=$(curl -sf "${AUTH_HEADER[@]}" \
+                "${BACKEND_URL}/api/alerts/notifications" \
+                | jq -r '.data.total_items' 2>/dev/null) || count=""
+            [ "$count" = "$expected" ] && break
+            sleep 0.2
+        done
+        printf '%s' "$count"
+    }
+
+    ENVELOPE_1=$(cat "${GIT_ROOT}/test-data/notification-samples/envelope-1.json")
+    ENVELOPE_2=$(cat "${GIT_ROOT}/test-data/notification-samples/envelope-2.json")
+
+    webhook_status_check "Webhook accepts valid envelope (202)" "${ENVELOPE_1}" "202"
+    webhook_status_check "Webhook rejects malformed JSON (400)" "not json" "400"
+    webhook_status_check "Webhook rejects missing fields (400)" '{"msg": "x"}' "400"
+
+    TOTAL=$((TOTAL + 1))
+    printf "  %-55s " "Ingested record appears in list"
+    NOTIF_COUNT=$(poll_notification_count 1)
+    if [ "$NOTIF_COUNT" = "1" ]; then
+        green "PASS"
+        PASSED=$((PASSED + 1))
+    else
+        red "FAIL (expected 1 record, got '${NOTIF_COUNT}')"
+        FAILED=$((FAILED + 1))
+    fi
+
+    run_test "  record severity mapped (critical)" \
+        "/api/alerts/notifications?severity=critical" ".data.total_items" "1"
+    run_test "  attestation_failure alert generated" "/api/alerts" \
+        '[.data.items[] | select(.source == "keylime-notification" and .type == "attestation_failure")] | length' "1"
+
+    # Replaying the same envelope is a no-op: FR-096 dedup on
+    # agent|type|event_id|event_time.
+    webhook_status_check "Duplicate envelope still 202 (dedup)" "${ENVELOPE_1}" "202"
+    TOTAL=$((TOTAL + 1))
+    printf "  %-55s " "Duplicate does not create a second record"
+    NOTIF_COUNT=$(poll_notification_count 1)
+    if [ "$NOTIF_COUNT" = "1" ]; then
+        green "PASS"
+        PASSED=$((PASSED + 1))
+    else
+        red "FAIL (expected 1 record, got '${NOTIF_COUNT}')"
+        FAILED=$((FAILED + 1))
+    fi
+
+    # comm_error generates an agent_unresponsive alert (FR-098).
+    webhook_status_check "Webhook accepts comm_error envelope (202)" "${ENVELOPE_2}" "202"
+    TOTAL=$((TOTAL + 1))
+    printf "  %-55s " "Second record appears in list"
+    NOTIF_COUNT=$(poll_notification_count 2)
+    if [ "$NOTIF_COUNT" = "2" ]; then
+        green "PASS"
+        PASSED=$((PASSED + 1))
+    else
+        red "FAIL (expected 2 records, got '${NOTIF_COUNT}')"
+        FAILED=$((FAILED + 1))
+    fi
+    run_test "  agent_unresponsive alert generated" "/api/alerts" \
+        '[.data.items[] | select(.source == "keylime-notification" and .type == "agent_unresponsive")] | length' "1"
+
+    # Mark-read lifecycle (FR-009): Operator+ and 404 on unknown ids.
+    NOTIF_ID=$(curl -sf "${AUTH_HEADER[@]}" \
+        "${BACKEND_URL}/api/alerts/notifications" | jq -r '.data.items[0].id')
+    run_put_test "Mark notification read" \
+        "/api/alerts/notifications/${NOTIF_ID}/read" '{}' \
+        "(.data.read_at != null)" "true"
+    TOTAL=$((TOTAL + 1))
+    printf "  %-55s " "Mark read on unknown id returns 404"
+    READ_MISSING_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+        "${AUTH_HEADER[@]}" \
+        "${BACKEND_URL}/api/alerts/notifications/00000000-0000-4000-8000-00000000dead/read")
+    if [ "$READ_MISSING_STATUS" = "404" ]; then
+        green "PASS"
+        PASSED=$((PASSED + 1))
+    else
+        red "FAIL (expected 404, got ${READ_MISSING_STATUS})"
+        FAILED=$((FAILED + 1))
+    fi
+
+    # The 24h KPI reflects ingested notifications (FR-001).
+    run_test "KPI counts revocation events (24h)" "/api/kpis" \
+        ".data.revocation_events_24h" "2"
+
+    # FR-046: channel status reflects configuration.
+    run_test "Revocation channels: webhook configured" \
+        "/api/integrations/revocation-channels" \
+        '[.data[] | select(.name == "webhook") | .status] | .[0]' "configured"
+    run_test "Webhook receipts audited" \
+        "/api/audit-log?action=notification_received" \
+        "(.data.total_items > 0)" "true"
+else
+    echo "  (notification ingestion tests require the mocks; skipped in --no-mocks mode)"
+fi
 echo ""
 
 # -- Audit log endpoints --

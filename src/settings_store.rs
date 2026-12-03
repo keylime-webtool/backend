@@ -25,6 +25,10 @@ pub struct PersistedSettings {
     pub mtls: Option<MtlsConfig>,
     #[serde(default)]
     pub seed_mock_data: Option<bool>,
+    /// Notification-ingestion settings (FR-096/097). Absent when the
+    /// user never customized them; environment variables fill the gaps.
+    #[serde(default)]
+    pub notifications: Option<crate::config::NotificationsConfig>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -252,5 +256,24 @@ mod tests {
         let settings = PersistedSettings::default();
         assert!(settings.keylime.is_none());
         assert!(settings.mtls.is_none());
+        assert!(settings.notifications.is_none());
+    }
+
+    #[test]
+    fn round_trip_notifications_section() {
+        let settings = PersistedSettings {
+            notifications: Some(crate::config::NotificationsConfig {
+                zeromq_url: "tcp://10.0.0.5:8992".into(),
+                allow_unsigned: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string_pretty(&settings).unwrap();
+        let parsed: PersistedSettings = toml::from_str(&toml_str).unwrap();
+        let notifications = parsed.notifications.unwrap();
+        assert_eq!(notifications.zeromq_url, "tcp://10.0.0.5:8992");
+        assert!(notifications.allow_unsigned);
+        assert!(notifications.enabled);
     }
 }

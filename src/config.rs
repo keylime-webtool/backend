@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+
+use crate::models::alert::AlertSeverity;
 
 /// Top-level application configuration.
 #[derive(Debug, Deserialize)]
@@ -278,6 +280,88 @@ impl Default for SshConfig {
     }
 }
 
+/// Keylime revocation-notification ingestion settings (FR-096/097,
+/// SR-031). Resolved from the persisted settings file's
+/// `[notifications]` section, with environment variables filling any
+/// gaps (see `override_from_env`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationsConfig {
+    /// Master switch for the ingestion pipeline (both channels).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Verifier ZeroMQ PUB endpoint to subscribe to.
+    #[serde(default = "default_zeromq_url")]
+    pub zeromq_url: String,
+    /// PEM file (X.509 certificate or public key) holding the RSA
+    /// public key notifications must be signed with (SR-031).
+    #[serde(default)]
+    pub revocation_cert: Option<PathBuf>,
+    /// Whether the webhook receiver route is served (FR-097).
+    #[serde(default = "default_true")]
+    pub webhook_receiver_enabled: bool,
+    /// Dev-only escape hatch: accept notifications without a valid
+    /// signature. Records are still marked `signature_valid: false`.
+    #[serde(default)]
+    pub allow_unsigned: bool,
+    /// Administrator overrides for the FR-098 severity mapping
+    /// (Keylime label → dashboard severity).
+    #[serde(default)]
+    pub severity_overrides: HashMap<String, AlertSeverity>,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+            zeromq_url: default_zeromq_url(),
+            revocation_cert: None,
+            webhook_receiver_enabled: default_true(),
+            allow_unsigned: false,
+            severity_overrides: HashMap::new(),
+        }
+    }
+}
+
+impl NotificationsConfig {
+    /// Apply environment overrides for any variable that is set:
+    /// `NOTIFICATIONS_ENABLED`, `NOTIFICATIONS_ZEROMQ_URL`,
+    /// `NOTIFICATIONS_REVOCATION_CERT`,
+    /// `NOTIFICATIONS_WEBHOOK_RECEIVER_ENABLED`, and
+    /// `NOTIFICATIONS_ALLOW_UNSIGNED`.
+    pub fn override_from_env(mut self) -> Self {
+        if let Ok(value) = std::env::var("NOTIFICATIONS_ENABLED") {
+            self.enabled = env_flag_value(&value).unwrap_or(self.enabled);
+        }
+        if let Ok(value) = std::env::var("NOTIFICATIONS_ZEROMQ_URL") {
+            if !value.is_empty() {
+                self.zeromq_url = value;
+            }
+        }
+        if let Ok(value) = std::env::var("NOTIFICATIONS_REVOCATION_CERT") {
+            self.revocation_cert = if value.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(value))
+            };
+        }
+        if let Ok(value) = std::env::var("NOTIFICATIONS_WEBHOOK_RECEIVER_ENABLED") {
+            self.webhook_receiver_enabled = env_flag_value(&value).unwrap_or(true);
+        }
+        if let Ok(value) = std::env::var("NOTIFICATIONS_ALLOW_UNSIGNED") {
+            self.allow_unsigned = env_flag_value(&value).unwrap_or(false);
+        }
+        self
+    }
+}
+
+fn env_flag_value(raw: &str) -> Option<bool> {
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 // Defaults
 
 fn default_host() -> String {
@@ -330,6 +414,9 @@ fn default_observation_interval_secs() -> u64 {
 }
 fn default_ssh_port() -> u16 {
     22
+}
+fn default_zeromq_url() -> String {
+    "tcp://127.0.0.1:8992".to_string()
 }
 fn default_mfa_claim() -> String {
     "acr".to_string()
@@ -392,5 +479,50 @@ mod tests {
         assert_eq!(config.redirect_uri, "http://localhost:5173/auth/callback");
         assert!(config.is_public_client());
         assert!(config.is_complete());
+    }
+
+    #[test]
+    fn notifications_config_defaults() {
+        let config = NotificationsConfig::default();
+        assert!(config.enabled);
+        assert_eq!(config.zeromq_url, "tcp://127.0.0.1:8992");
+        assert!(config.revocation_cert.is_none());
+        assert!(config.webhook_receiver_enabled);
+        assert!(!config.allow_unsigned);
+        assert!(config.severity_overrides.is_empty());
+    }
+
+    #[test]
+    fn notifications_config_deserializes_toml_section() {
+        let raw = r#"
+            enabled = true
+            zeromq_url = "tcp://10.0.0.5:8992"
+            revocation_cert = "/etc/keylime/revocation_cert.pem"
+            webhook_receiver_enabled = false
+            allow_unsigned = false
+
+            [severity_overrides]
+            notice = "info"
+            warning = "critical"
+        "#;
+        let config: NotificationsConfig = toml::from_str(raw).unwrap();
+        assert_eq!(config.zeromq_url, "tcp://10.0.0.5:8992");
+        assert_eq!(
+            config.revocation_cert,
+            Some(PathBuf::from("/etc/keylime/revocation_cert.pem"))
+        );
+        assert!(!config.webhook_receiver_enabled);
+        assert_eq!(
+            config.severity_overrides.get("warning"),
+            Some(&AlertSeverity::Critical)
+        );
+    }
+
+    #[test]
+    fn notifications_config_partial_toml_uses_defaults() {
+        let config: NotificationsConfig = toml::from_str("").unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.zeromq_url, "tcp://127.0.0.1:8992");
+        assert!(!config.allow_unsigned);
     }
 }

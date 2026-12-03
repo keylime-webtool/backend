@@ -188,6 +188,10 @@ pub async fn get_agent(
         "accept_tpm_hash_algs": verifier_agent.accept_tpm_hash_algs,
         "accept_tpm_encryption_algs": verifier_agent.accept_tpm_encryption_algs,
         "accept_tpm_signing_algs": verifier_agent.accept_tpm_signing_algs,
+        // FR-099: Keylime-native event fields, passed through verbatim
+        // (null when the verifier reports none — never invented).
+        "severity_level": verifier_agent.severity_level,
+        "last_event_id": verifier_agent.last_event_id,
     });
 
     if let Some(ref reg) = registrar_agent {
@@ -324,6 +328,10 @@ pub async fn agent_action(
         }
         "delete" => {
             state.keylime().delete_agent(&id_str).await?;
+            // Remember dashboard-initiated deletes so fleet
+            // reconciliation does not misreport them as external
+            // removals (FR-101).
+            state.recently_deleted_agents().record(&id_str);
             Ok(Json(ApiResponse::ok(())))
         }
         "stop" => {
@@ -355,7 +363,15 @@ pub async fn bulk_action(
         let id_str = id.to_string();
         let result = match body.action.as_str() {
             "reactivate" => state.keylime().reactivate_agent(&id_str).await,
-            "delete" => state.keylime().delete_agent(&id_str).await,
+            "delete" => {
+                let result = state.keylime().delete_agent(&id_str).await;
+                if result.is_ok() {
+                    // See agent_action: suppress FR-101 detection for
+                    // dashboard-initiated deletes.
+                    state.recently_deleted_agents().record(&id_str);
+                }
+                result
+            }
             "stop" => state.keylime().reactivate_agent(&id_str).await,
             _ => {
                 return Err(AppError::BadRequest(format!(

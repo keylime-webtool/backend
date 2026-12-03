@@ -30,7 +30,7 @@ MSG=$(cat "$COMMIT_MSG_FILE")
 echo -e "${BOLD}Checking Signed-off-by...${RESET}"
 echo ""
 
-if echo "$MSG" | grep -qP '^Signed-off-by: .+ <.+>'; then
+if grep -qP '^Signed-off-by: .+ <.+' <<< "$MSG"; then
     echo -e "  commit message  ${GREEN}OK${RESET}"
     echo ""
     echo -e "${GREEN}${BOLD}Signed-off-by present.${RESET}"

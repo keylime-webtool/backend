@@ -2,6 +2,7 @@ pub mod alert;
 pub mod attestation;
 pub mod audit;
 pub mod cache;
+pub mod notification;
 pub mod policy;
 pub mod sqlite;
 
@@ -12,6 +13,7 @@ pub use alert::{AlertRepository, InMemoryAlertRepository};
 pub use attestation::{AttestationRepository, FallbackAttestationRepository};
 pub use audit::{AuditFilter, AuditRepository, InMemoryAuditRepository};
 pub use cache::{CacheBackend, InMemoryCacheBackend, RedisCacheBackend};
+pub use notification::{InMemoryNotificationRepository, NotificationRepository};
 pub use policy::{InMemoryPolicyRepository, PolicyRepository};
 pub use sqlite::SqliteDb;
 
@@ -22,6 +24,7 @@ pub struct Repositories {
     pub attestation: Arc<dyn AttestationRepository>,
     pub policy: Arc<dyn PolicyRepository>,
     pub audit: Arc<dyn AuditRepository>,
+    pub notification: Arc<dyn NotificationRepository>,
 }
 
 impl Repositories {
@@ -31,6 +34,7 @@ impl Repositories {
             attestation: Arc::new(FallbackAttestationRepository::new()),
             policy: Arc::new(InMemoryPolicyRepository::new()),
             audit: Arc::new(InMemoryAuditRepository::new()),
+            notification: Arc::new(InMemoryNotificationRepository::new()),
         }
     }
 }

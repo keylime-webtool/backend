@@ -8,10 +8,14 @@ mod tests {
     use crate::audit::logger::{AuditEntryParams, AuditLogger, AuditSeverity};
     use crate::models::alert::{Alert, AlertSeverity, AlertState, AlertType};
     use crate::models::attestation::{AttestationResult, FailureType};
+    use crate::models::notification::{
+        KeylimeNotificationType, NotificationFilter, NotificationRecord, NotificationSourceChannel,
+    };
     use crate::models::policy::{ApprovalStatus, Policy, PolicyChange, PolicyKind};
     use crate::repository::sqlite::{insert_alert, test_db};
     use crate::repository::{
-        AlertRepository, AttestationRepository, AuditRepository, Repositories,
+        AlertRepository, AttestationRepository, AuditRepository, NotificationRepository,
+        Repositories,
     };
 
     fn make_test_policy(id: &str, name: &str) -> Policy {
@@ -468,7 +472,8 @@ mod tests {
             &db.pool,
             &make_test_alert(SEED_IDS[0], AlertSeverity::Critical, AlertState::New),
         )
-        .await;
+        .await
+        .unwrap();
         insert_alert(
             &db.pool,
             &make_test_alert(
@@ -477,17 +482,20 @@ mod tests {
                 AlertState::Acknowledged,
             ),
         )
-        .await;
+        .await
+        .unwrap();
         insert_alert(
             &db.pool,
             &make_test_alert(SEED_IDS[2], AlertSeverity::Warning, AlertState::New),
         )
-        .await;
+        .await
+        .unwrap();
         insert_alert(
             &db.pool,
             &make_test_alert(SEED_IDS[3], AlertSeverity::Info, AlertState::Resolved),
         )
-        .await;
+        .await
+        .unwrap();
         insert_alert(
             &db.pool,
             &make_test_alert(
@@ -496,12 +504,14 @@ mod tests {
                 AlertState::UnderInvestigation,
             ),
         )
-        .await;
+        .await
+        .unwrap();
         insert_alert(
             &db.pool,
             &make_test_alert(SEED_IDS[5], AlertSeverity::Info, AlertState::Dismissed),
         )
-        .await;
+        .await
+        .unwrap();
         let repos = db.repositories();
         assert_alert_query_contract(&repos.alert, 6, 2, 2, "sqlite").await;
     }
@@ -547,7 +557,8 @@ mod tests {
             &db.pool,
             &make_test_alert(SEED_IDS[0], AlertSeverity::Critical, AlertState::New),
         )
-        .await;
+        .await
+        .unwrap();
         insert_alert(
             &db.pool,
             &make_test_alert(
@@ -556,7 +567,8 @@ mod tests {
                 AlertState::Acknowledged,
             ),
         )
-        .await;
+        .await
+        .unwrap();
         let repos = db.repositories();
         let new_id = Uuid::parse_str(SEED_IDS[0]).unwrap();
         let acked_id = Uuid::parse_str(SEED_IDS[1]).unwrap();
@@ -607,12 +619,14 @@ mod tests {
             &db.pool,
             &make_test_alert(SEED_IDS[0], AlertSeverity::Critical, AlertState::New),
         )
-        .await;
+        .await
+        .unwrap();
         insert_alert(
             &db.pool,
             &make_test_alert(SEED_IDS[3], AlertSeverity::Info, AlertState::Resolved),
         )
-        .await;
+        .await
+        .unwrap();
         let repos = db.repositories();
         let new_id = Uuid::parse_str(SEED_IDS[0]).unwrap();
         let resolved_id = Uuid::parse_str(SEED_IDS[3]).unwrap();
@@ -660,12 +674,14 @@ mod tests {
             &db.pool,
             &make_test_alert(SEED_IDS[2], AlertSeverity::Warning, AlertState::New),
         )
-        .await;
+        .await
+        .unwrap();
         insert_alert(
             &db.pool,
             &make_test_alert(SEED_IDS[3], AlertSeverity::Info, AlertState::Resolved),
         )
-        .await;
+        .await
+        .unwrap();
         let repos = db.repositories();
         let new_id = Uuid::parse_str(SEED_IDS[2]).unwrap();
         let resolved_id = Uuid::parse_str(SEED_IDS[3]).unwrap();
@@ -705,12 +721,14 @@ mod tests {
             &db.pool,
             &make_test_alert(SEED_IDS[0], AlertSeverity::Critical, AlertState::New),
         )
-        .await;
+        .await
+        .unwrap();
         insert_alert(
             &db.pool,
             &make_test_alert(SEED_IDS[5], AlertSeverity::Info, AlertState::Dismissed),
         )
-        .await;
+        .await
+        .unwrap();
         let repos = db.repositories();
         let new_id = Uuid::parse_str(SEED_IDS[0]).unwrap();
         let dismissed_id = Uuid::parse_str(SEED_IDS[5]).unwrap();
@@ -751,12 +769,14 @@ mod tests {
             &db.pool,
             &make_test_alert(SEED_IDS[0], AlertSeverity::Critical, AlertState::New),
         )
-        .await;
+        .await
+        .unwrap();
         insert_alert(
             &db.pool,
             &make_test_alert(SEED_IDS[3], AlertSeverity::Info, AlertState::Resolved),
         )
-        .await;
+        .await
+        .unwrap();
         let repos = db.repositories();
         let new_id = Uuid::parse_str(SEED_IDS[0]).unwrap();
         let resolved_id = Uuid::parse_str(SEED_IDS[3]).unwrap();
@@ -905,5 +925,239 @@ mod tests {
         let db = test_db().await;
         let repos = db.repositories();
         assert_count_agent_failures_contract(&repos.attestation, "sqlite").await;
+    }
+
+    // ──────────────────────────────────────────────
+    // 11. Behavioral equivalence: alert create
+    // ──────────────────────────────────────────────
+
+    fn make_created_alert(id: &str) -> Alert {
+        Alert {
+            id: Uuid::parse_str(id).unwrap(),
+            alert_type: AlertType::AgentUnresponsive,
+            severity: AlertSeverity::Warning,
+            description: "generated from a comm_error notification".into(),
+            affected_agents: vec!["agent-9".into()],
+            state: AlertState::New,
+            created_timestamp: Utc::now(),
+            acknowledged_timestamp: None,
+            assigned_to: None,
+            investigation_notes: None,
+            root_cause: None,
+            resolution: None,
+            auto_resolved: false,
+            escalation_count: 0,
+            sla_window: None,
+            source: "keylime-notification".into(),
+            external_ticket_id: None,
+            mock: false,
+        }
+    }
+
+    async fn assert_alert_create_contract(alert: &Arc<dyn AlertRepository>, label: &str) {
+        let created = make_created_alert("c0000001-0000-4000-8000-000000000001");
+        alert.create(&created).await.unwrap();
+
+        let fetched = alert.get(created.id).await;
+        assert!(fetched.is_some(), "[{label}] get after create");
+        let fetched = fetched.unwrap();
+        assert_eq!(fetched.alert_type, AlertType::AgentUnresponsive);
+        assert_eq!(fetched.source, "keylime-notification");
+        assert_eq!(fetched.state, AlertState::New);
+
+        let new_alerts = alert.list(None, Some("new"), true).await;
+        assert!(
+            new_alerts.iter().any(|a| a.id == created.id),
+            "[{label}] created alert should appear in list"
+        );
+
+        let duplicate = alert.create(&created).await;
+        assert!(
+            duplicate.is_err(),
+            "[{label}] creating the same id twice should fail"
+        );
+
+        // The created alert supports the full lifecycle.
+        alert.acknowledge(created.id).await.unwrap();
+        let acked = alert.get(created.id).await.unwrap();
+        assert_eq!(acked.state, AlertState::Acknowledged);
+    }
+
+    #[tokio::test]
+    async fn alert_create_equivalence_in_memory() {
+        let repos = Repositories::in_memory();
+        assert_alert_create_contract(&repos.alert, "in-memory").await;
+    }
+
+    #[tokio::test]
+    async fn alert_create_equivalence_sqlite() {
+        let db = test_db().await;
+        let repos = db.repositories();
+        assert_alert_create_contract(&repos.alert, "sqlite").await;
+    }
+
+    // ──────────────────────────────────────────────
+    // 12. Behavioral equivalence: notification repository
+    // ──────────────────────────────────────────────
+
+    fn make_test_notification(
+        id: &str,
+        agent_id: &str,
+        received_at: chrono::DateTime<Utc>,
+    ) -> NotificationRecord {
+        NotificationRecord {
+            id: Uuid::parse_str(id).unwrap(),
+            keylime_type: KeylimeNotificationType::Revocation,
+            agent_id: agent_id.into(),
+            event_id: Some("qoute_validation.quote_validation".into()),
+            severity_label: Some("critical".into()),
+            context: Some(serde_json::json!({"message": "quote validation failed"})),
+            meta_data: Some("meta".into()),
+            source_channel: NotificationSourceChannel::Zeromq,
+            event_time: "Thu Dec  3 09:00:00 2026".into(),
+            received_at,
+            signature_valid: true,
+            dedup_key: format!("dedup-{id}"),
+            read_at: None,
+            severity: AlertSeverity::Critical,
+        }
+    }
+
+    async fn assert_notification_contract(
+        notifications: &Arc<dyn NotificationRepository>,
+        label: &str,
+    ) {
+        // Empty repository.
+        assert!(
+            notifications
+                .list(&NotificationFilter::default())
+                .await
+                .unwrap()
+                .is_empty(),
+            "[{label}] starts empty"
+        );
+
+        // Insert + get round-trip with every field.
+        let record = make_test_notification(
+            "b0000001-0000-4000-8000-000000000001",
+            "agent-1",
+            Utc::now() - chrono::Duration::minutes(10),
+        );
+        notifications.insert(&record).await.unwrap();
+        let fetched = notifications.get(record.id).await.unwrap();
+        assert!(fetched.is_some(), "[{label}] get after insert");
+        let fetched = fetched.unwrap();
+        assert_eq!(fetched.agent_id, "agent-1");
+        assert_eq!(fetched.keylime_type, KeylimeNotificationType::Revocation);
+        assert_eq!(fetched.source_channel, NotificationSourceChannel::Zeromq);
+        assert_eq!(
+            fetched.event_id.as_deref(),
+            Some("qoute_validation.quote_validation")
+        );
+        assert_eq!(fetched.severity, AlertSeverity::Critical);
+        assert!(fetched.signature_valid);
+        assert!(fetched.read_at.is_none());
+        assert_eq!(
+            fetched.context.unwrap()["message"],
+            "quote validation failed"
+        );
+
+        // Dedup key uniqueness.
+        let mut duplicate = record.clone();
+        duplicate.id = Uuid::new_v4();
+        assert!(
+            notifications.insert(&duplicate).await.is_err(),
+            "[{label}] duplicate dedup key must fail"
+        );
+        let found = notifications
+            .find_by_dedup_key(&record.dedup_key)
+            .await
+            .unwrap();
+        assert!(found.is_some(), "[{label}] find_by_dedup_key");
+
+        // Second record with different agent: ordering + filters.
+        let second = make_test_notification(
+            "b0000001-0000-4000-8000-000000000002",
+            "agent-2",
+            Utc::now(),
+        );
+        notifications.insert(&second).await.unwrap();
+
+        let all = notifications
+            .list(&NotificationFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2, "[{label}] list all");
+        assert!(
+            all[0].received_at >= all[1].received_at,
+            "[{label}] newest first"
+        );
+
+        let by_agent = notifications
+            .list(&NotificationFilter {
+                agent_id: Some("agent-2".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(by_agent.len(), 1, "[{label}] filter by agent");
+
+        let by_type = notifications
+            .list(&NotificationFilter {
+                keylime_type: Some(KeylimeNotificationType::CommError),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(by_type.is_empty(), "[{label}] filter by type");
+
+        let by_severity = notifications
+            .list(&NotificationFilter {
+                severity: Some(AlertSeverity::Critical),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(by_severity.len(), 2, "[{label}] filter by severity");
+
+        // mark_read round-trip and 404 case.
+        let updated = notifications.mark_read(second.id).await.unwrap();
+        assert!(updated.is_some(), "[{label}] mark_read existing");
+        assert!(updated.unwrap().read_at.is_some());
+        let reread = notifications.get(second.id).await.unwrap().unwrap();
+        assert!(reread.read_at.is_some(), "[{label}] read_at persisted");
+        assert!(
+            notifications
+                .mark_read(Uuid::nil())
+                .await
+                .unwrap()
+                .is_none(),
+            "[{label}] mark_read unknown id"
+        );
+
+        // count_since window.
+        let since_recent = notifications
+            .count_since(Utc::now() - chrono::Duration::minutes(5))
+            .await
+            .unwrap();
+        assert_eq!(since_recent, 1, "[{label}] count_since recent window");
+        let since_old = notifications
+            .count_since(Utc::now() - chrono::Duration::hours(24))
+            .await
+            .unwrap();
+        assert_eq!(since_old, 2, "[{label}] count_since 24h window");
+    }
+
+    #[tokio::test]
+    async fn notification_equivalence_in_memory() {
+        let repos = Repositories::in_memory();
+        assert_notification_contract(&repos.notification, "in-memory").await;
+    }
+
+    #[tokio::test]
+    async fn notification_equivalence_sqlite() {
+        let db = test_db().await;
+        let repos = db.repositories();
+        assert_notification_contract(&repos.notification, "sqlite").await;
     }
 }

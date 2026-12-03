@@ -27,3 +27,11 @@ coverage/
 keylime*.db*
 tarpaulin-report.json
 .claude/
+
+# Local-only revocation-notification fixtures (SR-031 test keypair +
+# pre-signed envelopes). Never committed: a private key in git — even
+# a clearly-marked test key — trips secret scanners. Regenerate with
+# test-data/generate_notification_fixtures.sh.
+test-data/revocation_key.pem
+test-data/revocation_cert.pem
+test-data/notification-samples/

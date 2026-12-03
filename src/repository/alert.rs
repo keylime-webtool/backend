@@ -15,6 +15,9 @@ pub trait AlertRepository: Send + Sync + 'static {
         include_mock: bool,
     ) -> Vec<Alert>;
     async fn get(&self, id: Uuid) -> Option<Alert>;
+    /// Insert a new runtime-generated alert (FR-049 automatic alert
+    /// generation). The id must be pre-assigned by the caller.
+    async fn create(&self, alert: &Alert) -> Result<(), String>;
     async fn summary(&self, include_mock: bool) -> AlertSummary;
     async fn acknowledge(&self, id: Uuid) -> Result<(), String>;
     async fn investigate(&self, id: Uuid, assigned_to: Option<String>) -> Result<(), String>;
@@ -74,6 +77,15 @@ impl AlertRepository for InMemoryAlertRepository {
     async fn get(&self, id: Uuid) -> Option<Alert> {
         let alerts = self.alerts.read().unwrap();
         alerts.iter().find(|a| a.id == id).cloned()
+    }
+
+    async fn create(&self, alert: &Alert) -> Result<(), String> {
+        let mut alerts = self.alerts.write().unwrap();
+        if alerts.iter().any(|a| a.id == alert.id) {
+            return Err(format!("alert {} already exists", alert.id));
+        }
+        alerts.push(alert.clone());
+        Ok(())
     }
 
     async fn summary(&self, include_mock: bool) -> AlertSummary {

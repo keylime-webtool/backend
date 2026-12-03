@@ -1,11 +1,13 @@
 mod alert;
 mod attestation;
 mod audit;
+mod notification;
 mod policy;
 
 pub use alert::SqliteAlertRepository;
 pub use attestation::SqliteAttestationRepository;
 pub use audit::SqliteAuditRepository;
+pub use notification::SqliteNotificationRepository;
 pub use policy::SqlitePolicyRepository;
 
 #[cfg(test)]
@@ -102,6 +104,23 @@ CREATE TABLE IF NOT EXISTS correlated_incidents (
     recommended_action TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY NOT NULL,
+    keylime_type TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    event_id TEXT,
+    severity_label TEXT,
+    context TEXT,
+    meta_data TEXT,
+    source_channel TEXT NOT NULL,
+    event_time TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    signature_valid INTEGER NOT NULL DEFAULT 0,
+    dedup_key TEXT NOT NULL UNIQUE,
+    read_at TEXT,
+    severity TEXT NOT NULL
+);
 ";
 
 pub struct SqliteDb {
@@ -149,12 +168,17 @@ impl SqliteDb {
         SqliteAttestationRepository::new(self.pool.clone())
     }
 
+    pub fn notification_repo(&self) -> SqliteNotificationRepository {
+        SqliteNotificationRepository::new(self.pool.clone())
+    }
+
     pub fn repositories(&self) -> Repositories {
         Repositories {
             alert: Arc::new(self.alert_repo()),
             attestation: Arc::new(self.attestation_repo()),
             policy: Arc::new(self.policy_repo()),
             audit: Arc::new(self.audit_repo()),
+            notification: Arc::new(self.notification_repo()),
         }
     }
 }
