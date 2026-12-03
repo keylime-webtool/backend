@@ -14,9 +14,12 @@ use keylime_webtool_backend::keylime::client::KeylimeClient;
 use keylime_webtool_backend::repository::{
     CacheBackend, InMemoryCacheBackend, RedisCacheBackend, Repositories, SqliteDb,
 };
+use keylime_webtool_backend::services::notification_ingest::load_revocation_public_key;
 use keylime_webtool_backend::settings_store;
 use keylime_webtool_backend::state::AppState;
-use keylime_webtool_backend::tasks::background_observation_loop;
+use keylime_webtool_backend::tasks::{
+    background_notification_subscriber, background_observation_loop,
+};
 
 #[cfg(not(tarpaulin_include))]
 #[tokio::main]
@@ -49,6 +52,41 @@ async fn main() -> anyhow::Result<()> {
         .as_ref()
         .and_then(|s| s.seed_mock_data)
         .unwrap_or(false);
+
+    // Notification ingestion (FR-096/097): the persisted [notifications]
+    // section provides the base, environment variables fill any gaps
+    // (same precedence as the Keylime URL settings above). Read before
+    // `persisted` is consumed by the mTLS extraction below.
+    let notifications = persisted
+        .as_ref()
+        .and_then(|s| s.notifications.clone())
+        .unwrap_or_default()
+        .override_from_env();
+    if notifications.allow_unsigned {
+        tracing::warn!(
+            "NOTIFICATIONS_ALLOW_UNSIGNED is enabled — unsigned revocation \
+             notifications will be ingested but marked signature_valid=false \
+             (SR-031 dev-only escape hatch; never use in production)"
+        );
+    }
+    let revocation_key = match notifications.revocation_cert.as_ref() {
+        Some(path) => match load_revocation_key(path).await {
+            Ok(key) => Some(key),
+            Err(e) => {
+                if notifications.allow_unsigned {
+                    tracing::warn!("revocation cert at {} unreadable: {e}", path.display());
+                    None
+                } else {
+                    anyhow::bail!(
+                        "failed to load revocation certificate {}: {e} (SR-031; set \
+                         NOTIFICATIONS_ALLOW_UNSIGNED=true only for development)",
+                        path.display()
+                    );
+                }
+            }
+        },
+        None => None,
+    };
 
     let mtls = persisted.and_then(|s| s.mtls);
 
@@ -122,6 +160,8 @@ async fn main() -> anyhow::Result<()> {
         config_path,
         seed_mock_data,
     )
+    .with_notification_repo(repos.notification)
+    .with_notifications(notifications, revocation_key)
     .with_audit_service(audit_service)
     .with_auth(auth_service);
 
@@ -130,8 +170,17 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(background_observation_loop(
         state.clone(),
         observation_interval_secs,
-        shutdown_rx,
+        shutdown_rx.clone(),
     ));
+
+    if state.notifications().enabled {
+        tokio::spawn(background_notification_subscriber(
+            state.clone(),
+            shutdown_rx,
+        ));
+    } else {
+        tracing::info!("notification ingestion disabled (NOTIFICATIONS_ENABLED=false)");
+    }
 
     let app = routes::build_router(state);
 
@@ -139,15 +188,27 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("listening on {addr}");
 
     let listener = TcpListener::bind(addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            tokio::signal::ctrl_c()
-                .await
-                .expect("failed to listen for ctrl-c");
-            tracing::info!("shutdown signal received");
-            drop(shutdown_tx);
-        })
-        .await?;
+    // ConnectInfo arms the webhook receiver with the verifier's
+    // source address for audit entries (FR-097).
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to listen for ctrl-c");
+        tracing::info!("shutdown signal received");
+        drop(shutdown_tx);
+    })
+    .await?;
 
     Ok(())
+}
+
+/// Read and parse the SR-031 revocation public key from disk.
+async fn load_revocation_key(path: &std::path::Path) -> anyhow::Result<rsa::RsaPublicKey> {
+    let pem = tokio::fs::read_to_string(path).await?;
+    load_revocation_public_key(&pem)
+        .ok_or_else(|| anyhow::anyhow!("no RSA public key found in {}", path.display()))
 }

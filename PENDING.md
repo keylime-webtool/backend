@@ -2,26 +2,30 @@
 
 ## Pending Implementation -- Keylime Webtool Backend
 
-### Current Status: ~78% of route handlers fully implemented (62/80)
+### Current Status: ~84% of route handlers fully implemented (67/80)
 
 Of the 80 HTTP route handlers registered in `src/api/routes.rs`:
 
-- **62 fully implemented** (the 57 previously done plus the 4 auth handlers
-  and the newer settings/integration routes; the demo-login endpoint was
-  removed once the frontend dropped the affordance)
-- **13 stubs** returning `500 not implemented` (policy CRUD, incidents, alert notifications/thresholds, compliance export)
-- **4 placeholders** returning valid JSON with `"status": "not_configured"` (see section 6)
-- **1 WebSocket handler** that is an echo-only skeleton (section 7)
+- **67 fully implemented** (the 62 previously done plus the
+  notification list/mark-read handlers and the revocation webhook
+  receiver; the demo-login endpoint was removed once the frontend
+  dropped the affordance)
+- **11 stubs** returning `500 not implemented` (policy CRUD, incidents, alert thresholds, compliance export)
+- **3 placeholders** returning valid JSON with `"status": "not_configured"` (see section 6)
+- **1 WebSocket handler** with a real subscription model (section 7)
 
 Infrastructure wiring is done: repository traits (#79), SQLite persistence (#80),
 Redis cache, the background observation loop (#87), the audit recording
-service, and **OIDC authentication with three-tier RBAC enforcement**
-(SR-001/002/003/010/011) are all live in `AppState` (`src/state.rs`) and
-`main.rs` (`src/main.rs`). The remaining work is repository-layer stubs and
-the feature handlers that depend on them.
+service, **OIDC authentication with three-tier RBAC enforcement**
+(SR-001/002/003/010/011), and **revocation notification ingestion**
+(FR-096/097/100: ZeroMQ subscriber + webhook receiver + SR-031 RSA
+signature verification + WebSocket notifications channel) are all live
+in `AppState` (`src/state.rs`) and `main.rs` (`src/main.rs`). The
+remaining work is repository-layer stubs and the feature handlers that
+depend on them.
 
-Last refreshed: 2026-12-02 (auth enforcement + `prompt=login` re-login fix
-landed; previous refresh was 2026-11-24 at PR #158).
+Last refreshed: 2026-12-03 (notification ingestion landed; previous
+refresh was 2026-12-02 at PR #165 after the OIDC wiring).
 
 ---
 
@@ -85,6 +89,22 @@ landed; previous refresh was 2026-11-24 at PR #158).
   needs a follow-up alignment
 - Circuit-breaker state on the Verifier client, push-mode/Timeout agent states,
   unified performance summary endpoint (#94)
+- **Revocation notification ingestion (FR-096/097/098/099/100/101,
+  SR-031, NFR-029)** — `src/services/notification_ingest.rs` (parse →
+  RSA-verify → dedup → persist → alert → WS broadcast),
+  `NotificationRepository` + SQLite `notifications` table,
+  `AlertRepository::create` for runtime alert generation, ZeroMQ
+  subscriber task (`src/tasks/notifications.rs`, monitor-based
+  reconnect + FR-046 channel health), webhook receiver
+  (`POST /api/integrations/notifications/revocation`, 202/400),
+  `GET /api/alerts/notifications` + `PUT .../{id}/read`,
+  `/ws/events?token=…&channel=notifications` subscription model with
+  `notification.created` frames, `revocation_events_24h` KPI,
+  `severity_level`/`last_event_id` agent pass-through, FR-101
+  external-deletion detection in fleet reconciliation, and local-only
+  signed test fixtures (`test-data/generate_notification_fixtures.sh`
+  + `examples/revocation_publisher.rs` — the keypair is gitignored so
+  secret scanners never see a private key)
 
 ---
 
@@ -129,22 +149,25 @@ Follow-ups (tracked in section 9):
 
 ---
 
-### 2. Alert Management (2 stub handlers + missing automatic generation)
+### 2. Alert Management (1 stub handler + automatic generation partially shipped)
 
 Alert lifecycle (list/get/acknowledge/investigate/resolve/dismiss/escalate) is implemented
-against `AlertRepository` (SQLite with `seed_if_empty`, or in-memory). Remaining work:
+against `AlertRepository` (SQLite with `seed_if_empty`, or in-memory), and
+`AlertRepository::create` supports runtime alert generation — currently used
+by the notification pipeline (revocation → `attestation_failure`,
+comm_error → `agent_unresponsive`, source `keylime-notification`; FR-098).
+Remaining work:
 
 | Handler | File | Requirement |
 |---|---|---|
-| `list_notifications()` | `src/api/handlers/alerts.rs:182` | FR-009 -- in-app notification bell with badge count |
-| `update_thresholds()` | `src/api/handlers/alerts.rs:197` | FR-011 -- configurable alert thresholds (Admin only) |
+| `update_thresholds()` | `src/api/handlers/alerts.rs` | FR-011 -- configurable alert thresholds (Admin only) |
 
 #### Pending: Automatic alert generation for down systems
 
-No alerts are currently raised automatically. `ServiceDown` exists only as an enum variant
-(`src/models/alert.rs:33`) — no code path constructs or raises it. The background
-observation loop (`src/tasks/observations.rs`) records attestation observations but never
-creates alerts. Required scenarios:
+No `service_down` alerts are raised automatically yet. `ServiceDown` exists only as an enum variant
+(`src/models/alert.rs`) — no code path constructs or raises it. The background
+observation loop (`src/tasks/observations.rs`) records attestation observations and
+detects externally-removed agents (FR-101) but never creates service alerts. Required scenarios:
 
 | Alert Condition | Alert Type | Severity | Requirement |
 |---|---|---|---|
@@ -158,13 +181,14 @@ Implementation approach:
 
 - Extend the existing background observation loop (or the Verifier circuit breaker) to
   detect Verifier/Registrar unreachability and insert/resolve `service_down` alerts in
-  `AlertRepository` (FR-049 auto-resolve on recovery)
+  `AlertRepository` (FR-049 auto-resolve on recovery); `AlertRepository::create` now exists
 - For **backend unreachable**, detection must happen in the frontend (axios interceptor or
   WebSocket disconnect handler) since the backend cannot observe its own downtime
 
 #### Pending: Alert generation from attestation failures
 
-Alerts should be created automatically when agents fail attestation:
+Notifications from Keylime now generate alerts (FR-098, shipped), but
+locally-detected attestation failures do not yet:
 
 | Alert Condition | Alert Type | Severity | Requirement |
 |---|---|---|---|
@@ -177,9 +201,10 @@ Alerts should be created automatically when agents fail attestation:
 
 #### Persistence caveat
 
-When `DATABASE_URL` is unset the in-memory `AlertRepository` is used and all alerts are
-lost on restart. With `DATABASE_URL=sqlite:...` alerts persist. The alert thresholds
-themselves have no persistence (blocked by `update_thresholds` stub above).
+When `DATABASE_URL` is unset the in-memory `AlertRepository`/`NotificationRepository`
+are used and alerts/notifications are lost on restart. With `DATABASE_URL=sqlite:...`
+both persist. The alert thresholds themselves have no persistence (blocked by
+`update_thresholds` stub above).
 
 ---
 
@@ -244,25 +269,36 @@ These return valid JSON with placeholder data:
 
 - `database_metrics()` -- `src/api/handlers/performance.rs:89` (FR-065 -- DB pool
   monitoring; reports zeroed metrics until a real pool is observed)
-- `durable_backends()` -- `src/api/handlers/integrations.rs:203` (FR-058). Note the
+- `durable_backends()` -- `src/api/handlers/integrations.rs` (FR-058). Note the
   response content is stale: it reports Redis as "integration pending" although the Redis
   cache is wired via `REDIS_URL`
-- `revocation_channels()` -- `src/api/handlers/integrations.rs:217` (FR-046)
-- `siem_status()` -- `src/api/handlers/integrations.rs:234` (FR-063)
+- `siem_status()` -- `src/api/handlers/integrations.rs` (FR-063)
+
+**Shipped:** `revocation_channels()` now reports real ZeroMQ subscriber
+health (connected/disconnected + last error, via the socket monitor)
+and webhook receiver configuration (FR-046).
 
 ---
 
-### 7. WebSocket (echo skeleton only)
+### 7. WebSocket (subscription model shipped; remaining producers pending)
 
-`src/api/ws.rs:20-27` has 4 TODOs:
+`src/api/ws.rs` now implements the SDD 3.4.4 subscription model
+(FR-100):
 
-- Authentication on connect
-- Event channel subscriptions (KPI, agents, alerts, policies)
-- Heartbeat/ping-pong
-- Subscription message parsing
+- Auth-on-connect via `?token=<jwt>` (same validation as `require_auth`,
+  including session revocation; browsers cannot send Authorization
+  headers on upgrades, hence the query parameter)
+- Channel subscriptions via `?channel=` or first-message
+  `{"action":"subscribe","channel":"..."}` over the `kpis`, `agents`,
+  `alerts`, `policies`, and `notifications` channels
+- `notifications` is fully wired end-to-end: ingestion publishes
+  `{"type":"notification.created","data":<record>}` frames
+- Ping/pong handling and graceful cleanup on disconnect
 
-Currently every text message is echoed back. Required for NFR-005 (10K concurrent
-connections, <100ms p99) and NFR-021 (real-time UI updates).
+Remaining work (FR-002, NFR-021): the `kpis`, `agents`, `alerts`, and
+`policies` channels have no producers yet — events that should feed
+them (agent state changes, alert lifecycle, policy approvals) still
+need publishers on the shared `EventBus` (`src/api/events.rs`).
 
 ---
 
@@ -290,19 +326,23 @@ connections, <100ms p99) and NFR-021 (real-time UI updates).
    `SessionStore` wired for revocation (SR-011), mock-IdP integration tests
 3. **Policy repository versioning** — `list_versions`/`diff`/`rollback` in both repo
    backends, then the 7 policy handlers with Keylime write-through (FR-034/035/039)
-4. **Automatic alert generation** — extend the observation loop to raise/resolve
-   `service_down` and attestation-failure alerts in `AlertRepository` (FR-046/047/049)
-5. **Alert notifications & thresholds** — `list_notifications` + `update_thresholds`
-   handlers with threshold persistence (FR-009/011)
+4. **Automatic alert generation (service_down)** — extend the observation loop to
+   raise/resolve `service_down` alerts in `AlertRepository` (FR-046/047/049);
+   `create()` and notification-driven alerts (FR-098) are done
+5. **Alert thresholds** — `update_thresholds` handler with threshold
+   persistence (FR-011); `list_notifications` and the notification
+   pipeline are done
 6. **Incident correlation** — repository `correlate_incidents`/`get_incident`/`get_pipeline`,
    a writer for the `correlated_incidents` table, then the 3 incident handlers
    (FR-026/027/028)
-7. **WebSocket event streaming** — auth-on-connect, subscriptions, heartbeat; includes alert push
-   (NFR-005/021)
+7. ~~**WebSocket event streaming**~~ — **DONE for the subscription model +
+   notifications channel** (FR-100); the remaining producers (KPIs,
+   agents, alerts, policies) are follow-ups under FR-002/NFR-021
 8. **Remaining stubs & placeholders** — compliance export (FR-060), `database_metrics`
-   (FR-065), durable backends / revocation channels / SIEM status (FR-058/046/063)
-9. **Auth follow-ups** — WebSocket auth-on-connect, group-based role mapping
+   (FR-065), durable backends / SIEM status (FR-058/063);
+   `revocation_channels` is done (FR-046)
+9. **Auth follow-ups** — group-based role mapping
    (`role_mapping = "groups"`), rate limiting (SR-029), OIDC re-discovery
-   without restart
+   without restart (WebSocket auth-on-connect is done)
 10. **Routes & infra polish** — `/metrics`, CORS/tracing/rate limiting, TimescaleDB
     decision, HSM/Vault key support

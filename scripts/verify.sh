@@ -69,7 +69,7 @@ if git rev-parse HEAD &>/dev/null; then
     SHORT=$(git log -1 --format='%h %s' | head -c 72)
 
     printf "  %-20s" "Signed-off-by"
-    if echo "$LAST_MSG" | grep -qP '^Signed-off-by: .+ <.+>'; then
+    if grep -qP '^Signed-off-by: .+ <.+' <<< "$LAST_MSG"; then
         echo -e "${GREEN}OK${RESET}  ($SHORT)"
     else
         echo -e "${RED}FAIL${RESET}  ($SHORT)"

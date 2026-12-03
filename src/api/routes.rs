@@ -15,12 +15,13 @@ use super::ws;
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .nest("/api", api_routes(state.clone()))
-        // WebSocket: identity is resolved on connect, but event streaming
-        // and subscription handling are a separate task (NFR-005/021).
-        .route(
-            "/ws/events",
-            get(ws::ws_handler).layer(middleware::from_fn_with_state(state.clone(), optional_auth)),
-        )
+        // WebSocket: the handler authenticates the connection itself via
+        // the ?token= query parameter (full JWT + session-revocation
+        // check), because browsers cannot send Authorization headers on
+        // an upgrade request — so this route must NOT sit behind the
+        // optional_auth group layer, which would 401 it in strict mode
+        // (FR-100, SR-001).
+        .route("/ws/events", get(ws::ws_handler))
         .with_state(state)
     // TODO: GET /metrics -- Prometheus metrics endpoint (FR-063)
     // TODO: add CORS, tracing, rate limiting layers
@@ -261,6 +262,13 @@ fn alert_routes(state: AppState) -> Router<AppState> {
                 .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         )
         .route("/notifications", get(handlers::alerts::list_notifications))
+        .route(
+            "/notifications/{id}/read",
+            // Marking a notification read mutates shared state —
+            // Operator+ (SR-003 matrix, same tier as alert lifecycle).
+            put(handlers::alerts::mark_notification_read)
+                .layer(middleware::from_fn_with_state(state.clone(), require_write)),
+        )
         .route("/{id}", get(handlers::alerts::get_alert))
         // Alert lifecycle management is Operator+ (SR-003 matrix).
         .route(
@@ -326,6 +334,13 @@ fn integration_routes(state: AppState) -> Router<AppState> {
         .route(
             "/revocation-channels",
             get(handlers::integrations::revocation_channels),
+        )
+        // Keylime verifier webhook receiver (FR-097): the verifier
+        // cannot authenticate via OIDC, so the route relies on SR-031
+        // signature verification inside the ingestion pipeline instead.
+        .route(
+            "/notifications/revocation",
+            post(handlers::integrations::receive_revocation_webhook),
         )
         .route("/siem", get(handlers::integrations::siem_status))
         .route(

@@ -1,25 +1,62 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use rsa::RsaPublicKey;
 use tokio::time::Instant;
 
+use crate::api::events::EventBus;
 use crate::audit::service::AuditService;
 use crate::auth::service::{AuthService, AuthSettings};
-use crate::config::SshConfig;
+use crate::config::{NotificationsConfig, SshConfig};
 use crate::keylime::client::KeylimeClient;
 use crate::repository::{
-    AlertRepository, AttestationRepository, AuditRepository, CacheBackend, PolicyRepository,
+    AlertRepository, AttestationRepository, AuditRepository, CacheBackend, NotificationRepository,
+    PolicyRepository,
 };
+use crate::services::notification_ingest::{ChannelHealth, NotificationQuarantine};
 use crate::settings_store::{self, PersistedKeylime, PersistedSettings};
 
 const DEDUP_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long a dashboard-initiated delete suppresses external-removal
+/// detection for the same agent (FR-101).
+const RECENT_DELETE_TTL: Duration = Duration::from_secs(3600);
+
+/// Bound on remembered dashboard deletes so the set cannot grow
+/// without limit (FR-101).
+const RECENT_DELETE_CAPACITY: usize = 1000;
+
 struct AttestationSnapshot {
     success: bool,
     recorded_at: Instant,
+}
+
+/// Bounded, TTL-based memory of agents deleted through the dashboard,
+/// used to distinguish external removals from our own deletes (FR-101).
+#[derive(Default)]
+pub struct RecentlyDeletedAgents {
+    entries: Mutex<VecDeque<(String, std::time::Instant)>>,
+}
+
+impl RecentlyDeletedAgents {
+    pub fn record(&self, agent_id: &str) {
+        let mut entries = self.entries.lock().unwrap();
+        if entries.len() >= RECENT_DELETE_CAPACITY {
+            entries.pop_front();
+        }
+        entries.push_back((agent_id.to_string(), std::time::Instant::now()));
+    }
+
+    /// Whether `agent_id` was deleted via the dashboard within the TTL.
+    pub fn contains(&self, agent_id: &str) -> bool {
+        let mut entries = self.entries.lock().unwrap();
+        let now = std::time::Instant::now();
+        entries.retain(|(_, deleted_at)| now.duration_since(*deleted_at) < RECENT_DELETE_TTL);
+        entries.iter().any(|(id, _)| id == agent_id)
+    }
 }
 
 #[derive(Clone)]
@@ -29,6 +66,7 @@ pub struct AppState {
     pub attestation_repo: Arc<dyn AttestationRepository>,
     pub policy_repo: Arc<dyn PolicyRepository>,
     pub audit_repo: Arc<dyn AuditRepository>,
+    pub notification_repo: Arc<dyn NotificationRepository>,
     pub audit: Arc<AuditService>,
     pub cache: Arc<dyn CacheBackend>,
     pub auth: Arc<AuthService>,
@@ -36,6 +74,12 @@ pub struct AppState {
     seed_mock_data: Arc<AtomicBool>,
     ssh_config: Arc<SshConfig>,
     attestation_tracker: Arc<RwLock<HashMap<String, AttestationSnapshot>>>,
+    notifications: NotificationsConfig,
+    revocation_key: Option<Arc<RsaPublicKey>>,
+    events: EventBus,
+    zmq_health: Arc<RwLock<ChannelHealth>>,
+    quarantine: Arc<NotificationQuarantine>,
+    recently_deleted_agents: Arc<RecentlyDeletedAgents>,
 }
 
 impl AppState {
@@ -57,12 +101,19 @@ impl AppState {
             policy_repo,
             audit: Arc::new(AuditService::new(audit_repo.clone())),
             audit_repo,
+            notification_repo: Arc::new(crate::repository::InMemoryNotificationRepository::new()),
             cache,
             auth: Arc::new(AuthService::new(AuthSettings::development())),
             config_path,
             seed_mock_data: Arc::new(AtomicBool::new(seed_mock_data)),
             ssh_config: Arc::new(SshConfig::default()),
             attestation_tracker: Arc::new(RwLock::new(HashMap::new())),
+            notifications: NotificationsConfig::default(),
+            revocation_key: None,
+            events: EventBus::new(),
+            zmq_health: Arc::new(RwLock::new(ChannelHealth::default())),
+            quarantine: Arc::new(NotificationQuarantine::default()),
+            recently_deleted_agents: Arc::new(RecentlyDeletedAgents::default()),
         }
     }
 
@@ -85,8 +136,51 @@ impl AppState {
         self
     }
 
+    /// Wire the notification persistence backend (SQLite in
+    /// production; defaults to in-memory).
+    pub fn with_notification_repo(mut self, repo: Arc<dyn NotificationRepository>) -> Self {
+        self.notification_repo = repo;
+        self
+    }
+
+    /// Wire notification-ingestion settings and the SR-031 revocation
+    /// public key (production startup).
+    pub fn with_notifications(
+        mut self,
+        config: NotificationsConfig,
+        revocation_key: Option<RsaPublicKey>,
+    ) -> Self {
+        self.notifications = config;
+        self.revocation_key = revocation_key.map(Arc::new);
+        self
+    }
+
     pub fn ssh_config(&self) -> &SshConfig {
         &self.ssh_config
+    }
+
+    pub fn notifications(&self) -> &NotificationsConfig {
+        &self.notifications
+    }
+
+    pub fn revocation_key(&self) -> Option<Arc<RsaPublicKey>> {
+        self.revocation_key.clone()
+    }
+
+    pub fn events(&self) -> &EventBus {
+        &self.events
+    }
+
+    pub fn zmq_health(&self) -> Arc<RwLock<ChannelHealth>> {
+        self.zmq_health.clone()
+    }
+
+    pub fn quarantine(&self) -> &NotificationQuarantine {
+        &self.quarantine
+    }
+
+    pub fn recently_deleted_agents(&self) -> &RecentlyDeletedAgents {
+        &self.recently_deleted_agents
     }
 
     pub fn keylime(&self) -> Arc<KeylimeClient> {
@@ -121,6 +215,7 @@ impl AppState {
             } else {
                 None
             },
+            notifications: Some(self.notifications.clone()),
         };
         tokio::spawn(settings_store::save_persisted_settings(path, settings));
     }
@@ -224,5 +319,50 @@ mod tests {
             );
         }
         assert!(state.should_record_attestation("agent-1", true));
+    }
+
+    #[test]
+    fn recently_deleted_agents_records_membership() {
+        let deleted = RecentlyDeletedAgents::default();
+        assert!(!deleted.contains("agent-1"));
+        deleted.record("agent-1");
+        assert!(deleted.contains("agent-1"));
+        assert!(!deleted.contains("agent-2"));
+    }
+
+    #[test]
+    fn recently_deleted_agents_expires_after_ttl() {
+        let deleted = RecentlyDeletedAgents::default();
+        {
+            let mut entries = deleted.entries.lock().unwrap();
+            entries.push_back((
+                "agent-1".to_string(),
+                std::time::Instant::now() - RECENT_DELETE_TTL - Duration::from_secs(1),
+            ));
+        }
+        assert!(
+            !deleted.contains("agent-1"),
+            "expired entries must be pruned on lookup"
+        );
+    }
+
+    #[test]
+    fn recently_deleted_agents_is_bounded() {
+        let deleted = RecentlyDeletedAgents::default();
+        for i in 0..(RECENT_DELETE_CAPACITY + 50) {
+            deleted.record(&format!("agent-{i}"));
+        }
+        let count = deleted.entries.lock().unwrap().len();
+        assert_eq!(count, RECENT_DELETE_CAPACITY);
+    }
+
+    #[test]
+    fn default_state_wires_notification_infrastructure() {
+        let state = test_state();
+        assert!(!state.notifications().allow_unsigned, "SR-031 default");
+        assert!(state.notifications().enabled);
+        assert!(state.revocation_key().is_none());
+        assert!(state.quarantine().is_empty());
+        assert!(!state.recently_deleted_agents().contains("any"));
     }
 }

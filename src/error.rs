@@ -35,6 +35,9 @@ pub enum AppError {
     #[error(transparent)]
     Jwt(#[from] jsonwebtoken::errors::Error),
 
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+
     #[error("keylime API error: {0}")]
     KeylimeApi(#[from] reqwest::Error),
 
@@ -73,6 +76,7 @@ impl IntoResponse for AppError {
             AppError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "DATABASE_ERROR"),
             AppError::Redis(_) => (StatusCode::INTERNAL_SERVER_ERROR, "CACHE_ERROR"),
             AppError::Jwt(_) => (StatusCode::UNAUTHORIZED, "INVALID_TOKEN"),
+            AppError::Json(_) => (StatusCode::INTERNAL_SERVER_ERROR, "SERIALIZATION_ERROR"),
         };
 
         let body = ErrorBody {
@@ -177,6 +181,16 @@ mod tests {
         assert_eq!(
             status_of(AppError::KeylimeApi(err)),
             StatusCode::BAD_GATEWAY
+        );
+    }
+
+    #[test]
+    fn json_error_returns_500() {
+        let err: serde_json::Error =
+            serde_json::from_str::<serde_json::Value>("not json").unwrap_err();
+        assert_eq!(
+            status_of(AppError::Json(err)),
+            StatusCode::INTERNAL_SERVER_ERROR
         );
     }
 

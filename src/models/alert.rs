@@ -33,6 +33,9 @@ pub enum AlertType {
     ServiceDown,
     RateLimit,
     ClockSkew,
+    /// Keylime `comm_error` revocation notification: the agent stopped
+    /// responding to the verifier (FR-098).
+    AgentUnresponsive,
 }
 
 /// An alert in the system — fields match the frontend `Alert` interface.
@@ -304,6 +307,14 @@ mod tests {
         assert!(json.get("alert_type").is_none());
         assert!(json.get("mock").is_none());
         assert_eq!(json["type"], "cert_expiry");
+    }
+
+    #[test]
+    fn agent_unresponsive_alert_type_serializes() {
+        let json = serde_json::to_string(&AlertType::AgentUnresponsive).unwrap();
+        assert_eq!(json, "\"agent_unresponsive\"");
+        let deserialized: AlertType = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized, AlertType::AgentUnresponsive);
     }
 
     #[test]

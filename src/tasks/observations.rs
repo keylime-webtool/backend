@@ -77,6 +77,8 @@ async fn reconcile_fleet(state: &AppState) {
         );
     }
 
+    handle_externally_removed_agents(state, &removed_agents).await;
+
     let mut corrections = 0u64;
     for id_str in &verifier_ids {
         let tracked = state.tracked_success(id_str);
@@ -115,6 +117,27 @@ async fn reconcile_fleet(state: &AppState) {
         tracked_count = tracked_ids.len(),
         "reconciliation sweep complete"
     );
+}
+
+/// FR-101 external deletion detection: an agent that disappeared from
+/// the verifier without a matching dashboard-initiated delete is
+/// recorded as an Info notification (plus an audit entry) — never as
+/// a critical alert.
+async fn handle_externally_removed_agents(state: &AppState, removed: &[&String]) {
+    for agent_id in removed {
+        if state.recently_deleted_agents().contains(agent_id) {
+            info!(
+                agent_id,
+                "reconciliation: agent removed via dashboard — skipping external-removal record"
+            );
+            continue;
+        }
+        warn!(
+            agent_id,
+            "reconciliation: agent removed outside the dashboard (FR-101)"
+        );
+        crate::services::notification_ingest::record_external_agent_removal(state, agent_id).await;
+    }
 }
 
 #[cfg(test)]
@@ -207,6 +230,66 @@ mod tests {
         assert!(
             state.should_record_attestation("agent-1", false),
             "pass -> fail should record immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn externally_removed_agent_gets_info_notification_and_audit() {
+        use crate::models::notification::{KeylimeNotificationType, NotificationFilter};
+        use crate::repository::audit::AuditFilter;
+
+        let state = test_state();
+        let removed = ["agent-gone".to_string()];
+        handle_externally_removed_agents(&state, &removed.iter().collect::<Vec<_>>()).await;
+
+        let records = state
+            .notification_repo
+            .list(&NotificationFilter {
+                agent_id: Some("agent-gone".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].keylime_type,
+            KeylimeNotificationType::AgentRemoved
+        );
+        assert_eq!(
+            records[0].event_id.as_deref(),
+            Some("agent.removed_externally")
+        );
+
+        let entries = state
+            .audit_repo
+            .query(&AuditFilter::default())
+            .await
+            .unwrap();
+        assert!(entries
+            .iter()
+            .any(|e| e.action == "AGENT_REMOVED_EXTERNALLY" && e.resource == "agent-gone"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_deleted_agent_is_not_reported_as_external_removal() {
+        use crate::models::notification::NotificationFilter;
+
+        let state = test_state();
+        state.recently_deleted_agents().record("agent-deleted");
+        let removed = ["agent-deleted".to_string()];
+        handle_externally_removed_agents(&state, &removed.iter().collect::<Vec<_>>()).await;
+
+        let records = state
+            .notification_repo
+            .list(&NotificationFilter {
+                agent_id: Some("agent-deleted".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            records.is_empty(),
+            "dashboard deletes must not raise FR-101"
         );
     }
 }

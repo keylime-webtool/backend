@@ -107,6 +107,12 @@ impl AlertRepository for SqliteAlertRepository {
             .map(|row| row_to_alert(&row))
     }
 
+    async fn create(&self, alert: &Alert) -> Result<(), String> {
+        insert_alert(&self.pool, alert)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn summary(&self, include_mock: bool) -> AlertSummary {
         let mock_filter = if include_mock { "" } else { "WHERE mock = 0" };
         let sql = format!(
@@ -282,7 +288,9 @@ impl AlertRepository for SqliteAlertRepository {
             Ok((0,)) => {
                 tracing::info!("seeding alerts table with mock data");
                 for alert in seed_alerts() {
-                    insert_alert(&self.pool, &alert).await;
+                    if let Err(e) = insert_alert(&self.pool, &alert).await {
+                        tracing::warn!("failed to seed alert {}: {e}", alert.id);
+                    }
                 }
             }
             Ok(_) => {}
@@ -317,8 +325,8 @@ impl AlertRepository for SqliteAlertRepository {
     }
 }
 
-pub(crate) async fn insert_alert(pool: &SqlitePool, alert: &Alert) {
-    let agents_json = serde_json::to_string(&alert.affected_agents).unwrap();
+pub(crate) async fn insert_alert(pool: &SqlitePool, alert: &Alert) -> crate::error::AppResult<()> {
+    let agents_json = serde_json::to_string(&alert.affected_agents)?;
     sqlx::query(
         "INSERT INTO alerts (id, alert_type, severity, description, affected_agents, state, \
          created_timestamp, acknowledged_timestamp, assigned_to, investigation_notes, \
@@ -344,8 +352,8 @@ pub(crate) async fn insert_alert(pool: &SqlitePool, alert: &Alert) {
     .bind(&alert.external_ticket_id)
     .bind(alert.mock as i32)
     .execute(pool)
-    .await
-    .expect("insert test alert");
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -394,7 +402,8 @@ mod tests {
                 AlertState::New,
             ),
         )
-        .await;
+        .await
+        .unwrap();
         insert_alert(
             &db.pool,
             &make_alert(
@@ -403,7 +412,8 @@ mod tests {
                 AlertState::Acknowledged,
             ),
         )
-        .await;
+        .await
+        .unwrap();
         insert_alert(
             &db.pool,
             &make_alert(
@@ -412,7 +422,8 @@ mod tests {
                 AlertState::Resolved,
             ),
         )
-        .await;
+        .await
+        .unwrap();
 
         (Arc::new(repo), id_new, id_acked, id_resolved)
     }
