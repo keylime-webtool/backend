@@ -10,12 +10,16 @@
 #    perform RSA decryption — rsa is a transitive dependency only.
 # 2. Via openidconnect: used for JWT signature *verification*, which is not
 #    affected by the Marvin Attack timing sidechannel.
-# 3. Via sqlx-mysql (resolved but not activated): sqlx is configured with
-#    default-features = false and only the postgres driver is enabled.
-#    sqlx-mysql is not compiled or linked.
-# 4. No fixed rsa version is available upstream.
+# 3. The patched release is unreachable for now: RUSTSEC-2023-0071 lists
+#    patched = ">=0.10.0" (since 2026-11-08; rsa 0.10 migrates to
+#    constant-time crypto-bigint), but openidconnect 4.1.0 — the latest
+#    stable — requires rsa ^0.9.2, which semver-excludes the 0.10 series.
+#    rsa is not a direct dependency of this project (the only dependency
+#    path is openidconnect), and rsa 0.10 is a breaking release, so a
+#    [patch] override would break the openidconnect build.
 #
-# Re-evaluate when a patched rsa release is published.
+# Re-evaluate when openidconnect releases a version depending on rsa 0.10,
+# then remove this ignore (tracked in keylime-webtool/backend issue #1).
 #
 # RUSTSEC-2026-0097: rand 0.8.5 unsound with custom logger using rand::rng()
 #
