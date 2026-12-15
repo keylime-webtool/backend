@@ -121,28 +121,71 @@ pub(crate) async fn record_agent_observations(state: &AppState) {
     }
 }
 
-fn keylime_success_count(agent: &VerifierAgent) -> u64 {
-    agent.attestation_count.unwrap_or(0)
-}
-
 fn keylime_consecutive_failures(agent: &VerifierAgent) -> u64 {
     agent.consecutive_attestation_failures.unwrap_or(0) as u64
 }
 
-async fn sum_keylime_attestation_counts(state: &AppState) -> (u64, u64) {
+/// Sum the verifier agents' `consecutive_attestation_failures`.
+///
+/// Deliberately *not* summed: the verifier's `attestation_count` — it is a
+/// cumulative, range-agnostic counter that never resets and ignores the
+/// requested time window, so it must never feed a range-filtered KPI
+/// (FR-024). Successful attestations come from the local
+/// `attestation_results` table via the repository instead.
+async fn sum_keylime_consecutive_failures(state: &AppState) -> u64 {
     let agent_ids = match state.keylime().list_verifier_agents().await {
         Ok(ids) => ids,
-        Err(_) => return (0, 0),
+        Err(_) => return 0,
     };
-    let mut total_successful: u64 = 0;
     let mut total_consecutive_failures: u64 = 0;
     for id_str in &agent_ids {
         if let Ok(agent) = state.keylime().get_verifier_agent(id_str).await {
-            total_successful += keylime_success_count(&agent);
             total_consecutive_failures += keylime_consecutive_failures(&agent);
         }
     }
-    (total_successful, total_consecutive_failures)
+    total_consecutive_failures
+}
+
+/// Source-consistent KPI counts for a time range (FR-024).
+///
+/// All three counters come from the local `attestation_results` table via
+/// [`AttestationRepository::query_counts`], so the summary KPI cards and the
+/// hourly timeline buckets are built from the same data. The only verifier
+/// value mixed in is `consecutive_attestation_failures`, used as a floor for
+/// the failed count so freshly failing agents are surfaced before the
+/// observation loop records them.
+async fn attestation_kpi_counts(
+    state: &AppState,
+    range_start: DateTime<Utc>,
+    range_end: DateTime<Utc>,
+) -> AppResult<(u64, u64, u64)> {
+    let keylime_consecutive = sum_keylime_consecutive_failures(state).await;
+    let (successful, failed, timed_out) = state
+        .attestation_repo
+        .query_counts(range_start, range_end)
+        .await?;
+    Ok((successful, failed.max(keylime_consecutive), timed_out))
+}
+
+/// Build the FR-024 KPI summary from source-consistent counts.
+fn build_attestation_summary(
+    total_successful: u64,
+    total_failed: u64,
+    total_timed_out: u64,
+) -> AttestationSummary {
+    let total = total_successful + total_failed + total_timed_out;
+    let success_rate = if total > 0 {
+        (total_successful as f64 / total as f64) * 100.0
+    } else {
+        100.0
+    };
+    AttestationSummary {
+        total_successful,
+        total_failed,
+        total_timed_out,
+        average_latency_ms: 0.0,
+        success_rate,
+    }
 }
 
 /// GET /api/attestations/summary -- Analytics overview KPIs (FR-024).
@@ -154,31 +197,17 @@ pub async fn get_summary(
 
     record_agent_observations(&state).await;
 
-    let (keylime_successful, keylime_consecutive) = sum_keylime_attestation_counts(&state).await;
+    // All KPI counts come from the same range-filtered source; the
+    // verifier's cumulative `attestation_count` is intentionally excluded
+    // (see `attestation_kpi_counts`).
+    let (total_successful, total_failed, total_timed_out) =
+        attestation_kpi_counts(&state, range_start, range_end).await?;
 
-    let (_, repo_failed, repo_timed_out) = state
-        .attestation_repo
-        .query_counts(range_start, range_end)
-        .await?;
-
-    let total_successful = keylime_successful;
-    let total_failed = repo_failed.max(keylime_consecutive);
-    let total_timed_out = repo_timed_out;
-
-    let total = total_successful + total_failed + total_timed_out;
-    let success_rate = if total > 0 {
-        (total_successful as f64 / total as f64) * 100.0
-    } else {
-        100.0
-    };
-
-    Ok(Json(ApiResponse::ok(AttestationSummary {
+    Ok(Json(ApiResponse::ok(build_attestation_summary(
         total_successful,
         total_failed,
         total_timed_out,
-        average_latency_ms: 0.0,
-        success_rate,
-    })))
+    ))))
 }
 
 /// GET /api/attestations/timeline -- Hourly attestation time-series (FR-024).
@@ -190,16 +219,11 @@ pub async fn get_timeline(
 
     record_agent_observations(&state).await;
 
-    let (keylime_successful, keylime_consecutive) = sum_keylime_attestation_counts(&state).await;
-
-    let (_, repo_failed, repo_timed_out) = state
-        .attestation_repo
-        .query_counts(range_start, range_end)
-        .await?;
-
-    let fallback_successful = keylime_successful;
-    let fallback_failed = repo_failed.max(keylime_consecutive);
-    let fallback_timed_out = repo_timed_out;
+    // Fallback totals use the same source-consistent counts as the summary
+    // endpoint, so synthesized buckets distribute exactly the successful
+    // total `get_summary` reports for the same range.
+    let (fallback_successful, fallback_failed, fallback_timed_out) =
+        attestation_kpi_counts(&state, range_start, range_end).await?;
 
     let buckets = state
         .attestation_repo
@@ -547,18 +571,6 @@ mod tests {
     }
 
     #[test]
-    fn keylime_success_count_reads_attestation_count() {
-        let agent = push_pass_agent();
-        assert_eq!(keylime_success_count(&agent), 125000);
-    }
-
-    #[test]
-    fn keylime_success_count_defaults_to_zero() {
-        let agent = default_verifier();
-        assert_eq!(keylime_success_count(&agent), 0);
-    }
-
-    #[test]
     fn keylime_consecutive_failures_zero_for_timeout() {
         let agent = push_timeout_agent_zero_consecutive();
         assert_eq!(keylime_consecutive_failures(&agent), 0);
@@ -750,5 +762,80 @@ mod tests {
         assert_eq!(total_success, 100);
         assert_eq!(total_failed, 10);
         assert_eq!(total_timed_out, 5);
+    }
+
+    #[tokio::test]
+    async fn summary_reflects_repository_counts_not_cumulative_verifier_counter() {
+        // The mock agents carry a cumulative `attestation_count` of 125000+
+        // that is range-agnostic; the summary must report only the in-range
+        // repository observations instead.
+        let repo = FallbackAttestationRepository::new();
+
+        let pass = build_attestation_result(&push_pass_agent(), AgentState::Pass).unwrap();
+        let fail = build_attestation_result(&push_fail_agent(), AgentState::Fail).unwrap();
+        let timeout = build_attestation_result(&push_timeout_agent(), AgentState::Timeout).unwrap();
+
+        for _ in 0..10 {
+            repo.store_result(&pass).await.unwrap();
+        }
+        for _ in 0..3 {
+            repo.store_result(&fail).await.unwrap();
+        }
+        for _ in 0..2 {
+            repo.store_result(&timeout).await.unwrap();
+        }
+
+        let start = Utc::now() - chrono::Duration::hours(1);
+        let end = Utc::now() + chrono::Duration::hours(1);
+        let (successful, failed, timed_out) = repo.query_counts(start, end).await.unwrap();
+
+        let summary = build_attestation_summary(successful, failed, timed_out);
+
+        assert_eq!(summary.total_successful, 10);
+        assert_eq!(summary.total_failed, 3);
+        assert_eq!(summary.total_timed_out, 2);
+        assert!(
+            (summary.success_rate - (10.0 / 15.0) * 100.0).abs() < 0.01,
+            "success_rate must be computed over the same in-range counts, got {}",
+            summary.success_rate
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_and_timeline_agree_on_successful_total() {
+        let repo = FallbackAttestationRepository::new();
+
+        let pass = build_attestation_result(&push_pass_agent(), AgentState::Pass).unwrap();
+        let fail = build_attestation_result(&push_fail_agent(), AgentState::Fail).unwrap();
+        let timeout = build_attestation_result(&push_timeout_agent(), AgentState::Timeout).unwrap();
+
+        for _ in 0..10 {
+            repo.store_result(&pass).await.unwrap();
+        }
+        for _ in 0..3 {
+            repo.store_result(&fail).await.unwrap();
+        }
+        for _ in 0..2 {
+            repo.store_result(&timeout).await.unwrap();
+        }
+
+        let start = Utc::now() - chrono::Duration::hours(6);
+        let end = Utc::now() + chrono::Duration::hours(1);
+        let (successful, failed, timed_out) = repo.query_counts(start, end).await.unwrap();
+
+        // The timeline receives the same source-consistent counts the
+        // summary reports; its bucket sums must match them.
+        let buckets = repo
+            .query_timeline(start, end, successful, failed, timed_out)
+            .await
+            .unwrap();
+
+        let timeline_successful: u64 = buckets.iter().map(|b| b.successful).sum();
+        let timeline_failed: u64 = buckets.iter().map(|b| b.failed).sum();
+        let timeline_timed_out: u64 = buckets.iter().map(|b| b.timed_out).sum();
+
+        assert_eq!(timeline_successful, successful);
+        assert_eq!(timeline_failed, failed);
+        assert_eq!(timeline_timed_out, timed_out);
     }
 }
