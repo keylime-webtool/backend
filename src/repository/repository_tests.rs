@@ -863,6 +863,74 @@ mod tests {
     }
 
     // ──────────────────────────────────────────────
+    // 9b. Source consistency: summary KPIs vs timeline buckets
+    // ──────────────────────────────────────────────
+
+    async fn assert_summary_timeline_consistency_contract(
+        attestation: &Arc<dyn AttestationRepository>,
+        label: &str,
+    ) {
+        let start = Utc::now() - Duration::hours(6);
+        let end = Utc::now() + Duration::hours(1);
+
+        for _ in 0..7 {
+            attestation
+                .store_result(&make_attestation_result(true))
+                .await
+                .unwrap();
+        }
+        for _ in 0..4 {
+            attestation
+                .store_result(&make_attestation_result(false))
+                .await
+                .unwrap();
+        }
+
+        // The summary KPI counts (query_counts) and the timeline buckets are
+        // fed by the same range-filtered source, so the bucket sums must
+        // equal the summary totals for the same range.
+        let (successful, failed, timed_out) = attestation.query_counts(start, end).await.unwrap();
+        assert_eq!(successful, 7, "[{label}] should count 7 successful");
+        assert_eq!(failed, 4, "[{label}] should count 4 failed");
+        assert_eq!(timed_out, 0, "[{label}] should count 0 timed_out");
+
+        let buckets = attestation
+            .query_timeline(start, end, successful, failed, timed_out)
+            .await
+            .unwrap();
+
+        let timeline_successful: u64 = buckets.iter().map(|b| b.successful).sum();
+        let timeline_failed: u64 = buckets.iter().map(|b| b.failed).sum();
+        let timeline_timed_out: u64 = buckets.iter().map(|b| b.timed_out).sum();
+
+        assert_eq!(
+            timeline_successful, successful,
+            "[{label}] timeline successful sum must equal summary total_successful"
+        );
+        assert_eq!(
+            timeline_failed, failed,
+            "[{label}] timeline failed sum must equal summary total_failed"
+        );
+        assert_eq!(
+            timeline_timed_out, timed_out,
+            "[{label}] timeline timed_out sum must equal summary total_timed_out"
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_timeline_consistency_in_memory() {
+        let repos = Repositories::in_memory();
+        assert_summary_timeline_consistency_contract(&repos.attestation, "in-memory").await;
+    }
+
+    #[tokio::test]
+    async fn summary_timeline_consistency_sqlite() {
+        let db = test_db().await;
+        let repos = db.repositories();
+        assert_summary_timeline_consistency_contract(&repos.attestation, "sqlite").await;
+    }
+
+    // ──────────────────────────────────────────────
     // 10. Behavioral equivalence: count_agent_failures
     // ──────────────────────────────────────────────
 
