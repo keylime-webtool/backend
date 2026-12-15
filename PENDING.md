@@ -272,11 +272,14 @@ These return valid JSON with placeholder data:
 - `durable_backends()` -- `src/api/handlers/integrations.rs` (FR-058). Note the
   response content is stale: it reports Redis as "integration pending" although the Redis
   cache is wired via `REDIS_URL`
-- `siem_status()` -- `src/api/handlers/integrations.rs` (FR-063)
 
 **Shipped:** `revocation_channels()` now reports real ZeroMQ subscriber
 health (connected/disconnected + last error, via the socket monitor)
-and webhook receiver configuration (FR-046).
+and webhook receiver configuration (FR-046). `siem_status()` reports
+real per-channel configuration from `SiemConfig` (syslog/Splunk
+endpoints, Prometheus enabled/disabled + endpoint path) — only the
+actual forwarding (Syslog CEF/LEEF, Splunk HEC delivery, ECS export)
+remains pending (FR-063).
 
 ---
 
@@ -304,8 +307,16 @@ need publishers on the shared `EventBus` (`src/api/events.rs`).
 
 ### 8. Routes & Infrastructure TODOs
 
-- **Prometheus `/metrics` endpoint** -- TODO at `src/api/routes.rs:25` (FR-063)
-- **CORS / tracing / rate-limiting layers** -- TODO at `src/api/routes.rs:26`
+- ~~**Prometheus `/metrics` endpoint**~~ — **DONE** (FR-063): `GET /metrics`
+  outside the `/api` auth nest (scrapers cannot do OIDC login), gated by
+  `SIEM_PROMETHEUS_ENABLED` (default enabled; disabled answers 503). A
+  background collector (`src/tasks/metrics.rs`, `METRICS_INTERVAL_SECS`,
+  default 30s) populates attestation success rate (per mode), alert counts
+  (per severity+state), agent fleet size (per mode), and verifier round-trip
+  latency, plus reachability/circuit-breaker gauges. SIEM forwarding itself
+  (Syslog CEF/LEEF, Splunk HEC delivery, ECS export) is still pending —
+  `GET /api/integrations/siem` only reports per-channel configuration.
+- **CORS / tracing / rate-limiting layers** -- TODO at `src/api/routes.rs`
 - **TimescaleDB** (FR-058 durable attestation backend) — SQLite has effectively replaced
   TimescaleDB as the persistence backend (#80). What remains true: `src/storage/db.rs`
   (PgPool wrapper) is now dead code — referenced nowhere outside `src/storage/` — and the
@@ -339,10 +350,11 @@ need publishers on the shared `EventBus` (`src/api/events.rs`).
    notifications channel** (FR-100); the remaining producers (KPIs,
    agents, alerts, policies) are follow-ups under FR-002/NFR-021
 8. **Remaining stubs & placeholders** — compliance export (FR-060), `database_metrics`
-   (FR-065), durable backends / SIEM status (FR-058/063);
-   `revocation_channels` is done (FR-046)
+   (FR-065), durable backends (FR-058); `revocation_channels` is done (FR-046),
+   `/metrics` + SIEM status reporting are done (FR-063) — only SIEM forwarding
+   (Syslog/Splunk HEC delivery, ECS export) remains
 9. **Auth follow-ups** — group-based role mapping
    (`role_mapping = "groups"`), rate limiting (SR-029), OIDC re-discovery
    without restart (WebSocket auth-on-connect is done)
-10. **Routes & infra polish** — `/metrics`, CORS/tracing/rate limiting, TimescaleDB
+10. **Routes & infra polish** — CORS/tracing/rate limiting, TimescaleDB
     decision, HSM/Vault key support

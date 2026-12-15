@@ -6,6 +6,7 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod keylime;
+pub mod metrics;
 pub mod models;
 pub mod repository;
 pub mod services;

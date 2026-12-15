@@ -9,7 +9,7 @@ use tracing_subscriber::EnvFilter;
 use keylime_webtool_backend::api::routes;
 use keylime_webtool_backend::audit::service::AuditService;
 use keylime_webtool_backend::auth::service::{auth_service_from_env, AuthService};
-use keylime_webtool_backend::config::KeylimeConfig;
+use keylime_webtool_backend::config::{KeylimeConfig, SiemConfig};
 use keylime_webtool_backend::keylime::client::KeylimeClient;
 use keylime_webtool_backend::repository::{
     CacheBackend, InMemoryCacheBackend, RedisCacheBackend, Repositories, SqliteDb,
@@ -18,7 +18,7 @@ use keylime_webtool_backend::services::notification_ingest::load_revocation_publ
 use keylime_webtool_backend::settings_store;
 use keylime_webtool_backend::state::AppState;
 use keylime_webtool_backend::tasks::{
-    background_notification_subscriber, background_observation_loop,
+    background_notification_subscriber, background_observation_loop, metrics_collection_loop,
 };
 
 #[cfg(not(tarpaulin_include))]
@@ -150,6 +150,14 @@ async fn main() -> anyhow::Result<()> {
     // (SR-001/002/010/011).
     let auth_service: Arc<AuthService> = Arc::new(auth_service_from_env().await?);
 
+    // SIEM integration settings (FR-063): env-driven like the OIDC
+    // settings; Prometheus scraping is enabled by default.
+    let siem = SiemConfig::from_env();
+    let metrics_interval_secs: u64 = std::env::var("METRICS_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+
     let state = AppState::new(
         keylime_client,
         repos.alert,
@@ -162,10 +170,24 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_notification_repo(repos.notification)
     .with_notifications(notifications, revocation_key)
+    .with_siem(siem)
     .with_audit_service(audit_service)
     .with_auth(auth_service);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
+
+    if state.siem().prometheus_enabled {
+        if let Err(e) = keylime_webtool_backend::metrics::init() {
+            tracing::warn!("prometheus recorder installation failed: {e}");
+        }
+        tokio::spawn(metrics_collection_loop(
+            state.clone(),
+            metrics_interval_secs,
+            shutdown_rx.clone(),
+        ));
+    } else {
+        tracing::info!("prometheus metrics endpoint disabled (SIEM_PROMETHEUS_ENABLED=false)");
+    }
 
     tokio::spawn(background_observation_loop(
         state.clone(),

@@ -79,8 +79,6 @@ ignored = [
     "config",
     "hyper",
     "ipnet",
-    "metrics",
-    "metrics-exporter-prometheus",
     "opentelemetry",
     "rustls",
     "rustls-pki-types",

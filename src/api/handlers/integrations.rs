@@ -308,12 +308,51 @@ async fn record_revocation_receipt(state: &AppState, source_addr: SocketAddr) {
 }
 
 /// GET /api/integrations/siem -- SIEM integration status (FR-063).
-pub async fn siem_status() -> AppResult<Json<ApiResponse<serde_json::Value>>> {
+///
+/// Reports per-channel configuration state. The Splunk HEC token is a
+/// secret and is never included in the response — only whether one is
+/// configured.
+pub async fn siem_status(
+    State(state): State<AppState>,
+) -> AppResult<Json<ApiResponse<serde_json::Value>>> {
+    let siem = state.siem();
+
     Ok(Json(ApiResponse::ok(serde_json::json!({
-        "syslog_cef": { "status": "not_configured", "format": "CEF/LEEF" },
-        "splunk_hec": { "status": "not_configured", "format": "Splunk HEC JSON" },
-        "elastic": { "status": "not_configured", "format": "Elastic Common Schema" },
+        "syslog_cef": {
+            "status": channel_status(siem.syslog_endpoint.as_deref()),
+            "format": "CEF/LEEF",
+        },
+        "splunk_hec": {
+            "status": splunk_status(siem),
+            "format": "Splunk HEC JSON",
+        },
+        "elastic": {
+            "status": "not_configured",
+            "format": "Elastic Common Schema",
+            "note": "ECS export pending (FR-063)",
+        },
+        "prometheus": {
+            "status": if siem.prometheus_enabled { "enabled" } else { "disabled" },
+            "endpoint": "/metrics",
+            "format": "Prometheus text 0.0.4",
+        },
     }))))
+}
+
+fn channel_status(endpoint: Option<&str>) -> &'static str {
+    if endpoint.is_some() {
+        "configured"
+    } else {
+        "not_configured"
+    }
+}
+
+fn splunk_status(siem: &crate::config::SiemConfig) -> &'static str {
+    if siem.splunk_hec_endpoint.is_some() && siem.splunk_token.is_some() {
+        "configured"
+    } else {
+        "not_configured"
+    }
 }
 
 #[cfg(test)]
@@ -731,6 +770,65 @@ mod tests {
         let channels = response.0.data.unwrap();
         assert_eq!(channels[0]["status"], "disconnected");
         assert_eq!(channels[0]["last_error"], "connect timeout");
+    }
+
+    #[tokio::test]
+    async fn siem_status_defaults_report_prometheus_enabled() {
+        let state = webhook_state();
+        let response = siem_status(State(state)).await.unwrap();
+        let status = response.0.data.unwrap();
+
+        assert_eq!(status["syslog_cef"]["status"], "not_configured");
+        assert_eq!(status["splunk_hec"]["status"], "not_configured");
+        assert_eq!(status["elastic"]["status"], "not_configured");
+        assert_eq!(status["prometheus"]["status"], "enabled");
+        assert_eq!(status["prometheus"]["endpoint"], "/metrics");
+    }
+
+    #[tokio::test]
+    async fn siem_status_reports_configured_channels() {
+        let state = webhook_state().with_siem(crate::config::SiemConfig {
+            syslog_endpoint: Some("tcp://siem.example.com:514".into()),
+            splunk_hec_endpoint: Some("https://splunk.example.com:8088".into()),
+            splunk_token: Some("splunk-secret-token".into()),
+            prometheus_enabled: false,
+        });
+
+        let response = siem_status(State(state)).await.unwrap();
+        let status = response.0.data.unwrap();
+
+        assert_eq!(status["syslog_cef"]["status"], "configured");
+        assert_eq!(status["splunk_hec"]["status"], "configured");
+        assert_eq!(status["prometheus"]["status"], "disabled");
+    }
+
+    #[tokio::test]
+    async fn siem_status_splunk_without_token_is_not_configured() {
+        let state = webhook_state().with_siem(crate::config::SiemConfig {
+            splunk_hec_endpoint: Some("https://splunk.example.com:8088".into()),
+            ..Default::default()
+        });
+
+        let response = siem_status(State(state)).await.unwrap();
+        let status = response.0.data.unwrap();
+
+        assert_eq!(status["splunk_hec"]["status"], "not_configured");
+    }
+
+    #[tokio::test]
+    async fn siem_status_never_leaks_splunk_token() {
+        let state = webhook_state().with_siem(crate::config::SiemConfig {
+            splunk_hec_endpoint: Some("https://splunk.example.com:8088".into()),
+            splunk_token: Some("splunk-secret-token".into()),
+            ..Default::default()
+        });
+
+        let body = serde_json::to_string(&siem_status(State(state)).await.unwrap().0).unwrap();
+
+        assert!(
+            !body.contains("splunk-secret-token"),
+            "the HEC token must never appear in the response: {body}"
+        );
     }
 
     fn test_state_with_ssh() -> AppState {

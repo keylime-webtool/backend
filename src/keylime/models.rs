@@ -17,7 +17,7 @@ pub struct AgentListResults {
 /// `results`, so callers parse `results` as a `HashMap<String, VerifierAgent>`
 /// and extract the entry.  All fields use `#[serde(default)]` because the
 /// exact set of fields varies across Keylime versions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VerifierAgent {
     /// Populated by the caller from the map key — not in the JSON body.
     #[serde(default)]

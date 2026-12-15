@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use crate::api::events::EventBus;
 use crate::audit::service::AuditService;
 use crate::auth::service::{AuthService, AuthSettings};
-use crate::config::{NotificationsConfig, SshConfig};
+use crate::config::{NotificationsConfig, SiemConfig, SshConfig};
 use crate::keylime::client::KeylimeClient;
 use crate::repository::{
     AlertRepository, AttestationRepository, AuditRepository, CacheBackend, NotificationRepository,
@@ -75,6 +75,7 @@ pub struct AppState {
     ssh_config: Arc<SshConfig>,
     attestation_tracker: Arc<RwLock<HashMap<String, AttestationSnapshot>>>,
     notifications: NotificationsConfig,
+    siem: SiemConfig,
     revocation_key: Option<Arc<RsaPublicKey>>,
     events: EventBus,
     zmq_health: Arc<RwLock<ChannelHealth>>,
@@ -109,6 +110,7 @@ impl AppState {
             ssh_config: Arc::new(SshConfig::default()),
             attestation_tracker: Arc::new(RwLock::new(HashMap::new())),
             notifications: NotificationsConfig::default(),
+            siem: SiemConfig::default(),
             revocation_key: None,
             events: EventBus::new(),
             zmq_health: Arc::new(RwLock::new(ChannelHealth::default())),
@@ -157,6 +159,17 @@ impl AppState {
 
     pub fn ssh_config(&self) -> &SshConfig {
         &self.ssh_config
+    }
+
+    /// Wire SIEM integration settings (FR-063); defaults keep the
+    /// Prometheus scrape endpoint enabled.
+    pub fn with_siem(mut self, siem: SiemConfig) -> Self {
+        self.siem = siem;
+        self
+    }
+
+    pub fn siem(&self) -> &SiemConfig {
+        &self.siem
     }
 
     pub fn notifications(&self) -> &NotificationsConfig {

@@ -7,6 +7,7 @@ pub mod certificates;
 pub mod compliance;
 pub mod integrations;
 pub mod kpis;
+pub mod metrics;
 pub mod performance;
 pub mod policies;
 pub mod settings;

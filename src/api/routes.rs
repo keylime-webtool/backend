@@ -22,8 +22,13 @@ pub fn build_router(state: AppState) -> Router {
         // optional_auth group layer, which would 401 it in strict mode
         // (FR-100, SR-001).
         .route("/ws/events", get(ws::ws_handler))
+        // Prometheus scrape endpoint (FR-063): outside the /api nest
+        // and its optional_auth layer on purpose — scrapers cannot
+        // perform OIDC login. Exposure is gated by
+        // SiemConfig::prometheus_enabled inside the handler; see its
+        // doc comment for the security trade-off.
+        .route("/metrics", get(handlers::metrics::prometheus_metrics))
         .with_state(state)
-    // TODO: GET /metrics -- Prometheus metrics endpoint (FR-063)
     // TODO: add CORS, tracing, rate limiting layers
 }
 
