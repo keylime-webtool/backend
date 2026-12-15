@@ -166,6 +166,13 @@ curl http://localhost:8080/api/compliance/reports/nist-sp-800-155 | jq
 curl http://localhost:8080/api/integrations/durable | jq
 curl http://localhost:8080/api/integrations/revocation-channels | jq
 curl http://localhost:8080/api/integrations/siem | jq
+
+# Prometheus metrics endpoint (FR-063) — unauthenticated scrape surface,
+# gated by SIEM_PROMETHEUS_ENABLED (default: enabled; disabled answers 503).
+# Exposes attestation success rate (mode), alert counts (severity, state),
+# agent fleet size (mode), and verifier API latency (histogram).
+curl -s http://localhost:8080/metrics | head
+
 # Revocation webhook receiver (FR-097): the Keylime verifier POSTs
 # signed envelopes here; 202 = accepted (async processing), 400 = malformed.
 # curl -X POST -H "Content-Type: application/json" \
@@ -528,6 +535,16 @@ the exact scheme of upstream keylime `crypto.py rsa_sign/rsa_verify`.
 The same keys can be persisted in the settings file's
 `[notifications]` section (with `severity_overrides` as a nested
 table); environment variables fill whatever the file leaves unset.
+
+### SIEM / Prometheus (FR-063)
+
+| Variable | Default | Description |
+|---|---|---|
+| `SIEM_PROMETHEUS_ENABLED` | `true` | Serve `GET /metrics`. When `false`, the endpoint answers 503 with an empty body (a failed scrape) instead of an empty exposition. |
+| `SIEM_SYSLOG_ENDPOINT` | unset | Syslog CEF/LEEF endpoint. Status reporting only — forwarding is not implemented yet. |
+| `SIEM_SPLUNK_HEC_ENDPOINT` | unset | Splunk HEC endpoint. Status reporting only — delivery is not implemented yet. |
+| `SIEM_SPLUNK_TOKEN` | unset | Splunk HEC token (never returned by the API). |
+| `METRICS_INTERVAL_SECS` | `30` | How often the background collector refreshes the gauges/histograms. |
 
 ### Testing with mocks
 

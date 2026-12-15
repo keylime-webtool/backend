@@ -244,13 +244,57 @@ pub struct IntegrationsConfig {
     pub email: Option<EmailConfig>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SiemConfig {
     pub syslog_endpoint: Option<String>,
     pub splunk_hec_endpoint: Option<String>,
     pub splunk_token: Option<String>,
     #[serde(default = "default_true")]
     pub prometheus_enabled: bool,
+}
+
+impl Default for SiemConfig {
+    fn default() -> Self {
+        Self {
+            syslog_endpoint: None,
+            splunk_hec_endpoint: None,
+            splunk_token: None,
+            prometheus_enabled: default_true(),
+        }
+    }
+}
+
+/// Environment variables read by `SiemConfig::from_env`.
+pub const SIEM_SYSLOG_ENDPOINT_ENV: &str = "SIEM_SYSLOG_ENDPOINT";
+pub const SIEM_SPLUNK_HEC_ENDPOINT_ENV: &str = "SIEM_SPLUNK_HEC_ENDPOINT";
+pub const SIEM_SPLUNK_TOKEN_ENV: &str = "SIEM_SPLUNK_TOKEN";
+pub const SIEM_PROMETHEUS_ENABLED_ENV: &str = "SIEM_PROMETHEUS_ENABLED";
+
+impl SiemConfig {
+    /// SIEM settings from the environment, following the
+    /// `OidcConfig::from_env` convention. Only the Prometheus scrape
+    /// endpoint has an effect today (FR-063); the syslog and Splunk
+    /// endpoints configure the status report until forwarding ships.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Testable core of `from_env`: the lookup closure abstracts over
+    /// the process environment so tests need no global env mutation.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            syslog_endpoint: non_empty(lookup(SIEM_SYSLOG_ENDPOINT_ENV)),
+            splunk_hec_endpoint: non_empty(lookup(SIEM_SPLUNK_HEC_ENDPOINT_ENV)),
+            splunk_token: non_empty(lookup(SIEM_SPLUNK_TOKEN_ENV)),
+            prometheus_enabled: lookup(SIEM_PROMETHEUS_ENABLED_ENV)
+                .and_then(|value| value.to_ascii_lowercase().parse::<bool>().ok())
+                .unwrap_or(true),
+        }
+    }
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.is_empty())
 }
 
 #[derive(Debug, Deserialize)]
@@ -524,5 +568,72 @@ mod tests {
         assert!(config.enabled);
         assert_eq!(config.zeromq_url, "tcp://127.0.0.1:8992");
         assert!(!config.allow_unsigned);
+    }
+
+    #[test]
+    fn siem_config_defaults_enable_prometheus() {
+        let config = SiemConfig::default();
+        assert!(config.prometheus_enabled);
+        assert!(config.syslog_endpoint.is_none());
+        assert!(config.splunk_hec_endpoint.is_none());
+        assert!(config.splunk_token.is_none());
+    }
+
+    #[test]
+    fn siem_config_empty_toml_enables_prometheus() {
+        let config: SiemConfig = toml::from_str("").unwrap();
+        assert!(config.prometheus_enabled);
+    }
+
+    #[test]
+    fn siem_config_from_lookup_reads_all_fields() {
+        let config = SiemConfig::from_lookup(|key| match key {
+            "SIEM_SYSLOG_ENDPOINT" => Some("tcp://siem.example.com:514".into()),
+            "SIEM_SPLUNK_HEC_ENDPOINT" => Some("https://splunk.example.com:8088".into()),
+            "SIEM_SPLUNK_TOKEN" => Some("splunk-secret".into()),
+            "SIEM_PROMETHEUS_ENABLED" => Some("true".into()),
+            _ => None,
+        });
+        assert_eq!(
+            config.syslog_endpoint.as_deref(),
+            Some("tcp://siem.example.com:514")
+        );
+        assert_eq!(
+            config.splunk_hec_endpoint.as_deref(),
+            Some("https://splunk.example.com:8088")
+        );
+        assert_eq!(config.splunk_token.as_deref(), Some("splunk-secret"));
+        assert!(config.prometheus_enabled);
+    }
+
+    #[test]
+    fn siem_config_from_lookup_defaults_when_unset() {
+        let config = SiemConfig::from_lookup(|_| None);
+        assert!(config.syslog_endpoint.is_none());
+        assert!(config.splunk_hec_endpoint.is_none());
+        assert!(config.splunk_token.is_none());
+        assert!(config.prometheus_enabled);
+    }
+
+    #[test]
+    fn siem_config_from_lookup_can_disable_prometheus() {
+        for value in ["false", "FALSE", "False"] {
+            let config = SiemConfig::from_lookup(|_| Some(value.to_string()));
+            assert!(!config.prometheus_enabled, "value {value} must disable");
+        }
+    }
+
+    #[test]
+    fn siem_config_from_lookup_ignores_blank_endpoints() {
+        let config = SiemConfig::from_lookup(|_| Some(String::new()));
+        assert!(config.syslog_endpoint.is_none());
+        assert!(config.splunk_hec_endpoint.is_none());
+        assert!(config.splunk_token.is_none());
+    }
+
+    #[test]
+    fn siem_config_from_lookup_invalid_flag_falls_back_to_enabled() {
+        let config = SiemConfig::from_lookup(|_| Some("yes-please".into()));
+        assert!(config.prometheus_enabled);
     }
 }
