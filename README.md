@@ -343,7 +343,7 @@ get 401.
 
 | Variable | Default | Description |
 |---|---|---|
-| `JWT_SECRET` | — (required in release) | HMAC secret for session JWTs. In dev builds an ephemeral random secret is generated with a warning when unset. |
+| `JWT_SECRET` | — (required in release) | HMAC secret for session JWTs. In dev builds an ephemeral random secret is generated with a warning when unset — every restart then invalidates all sessions and the frontend silently degrades to anonymous Viewer (SR-001), so set a fixed `JWT_SECRET` for stable dev sessions. |
 | `OIDC_ISSUER_URL` | unset | **The only required IdP setting.** IdP issuer, e.g. `https://sso.redhat.com/auth/realms/redhat-external`. Discovery happens at startup; when unset, login returns 503 and only anonymous viewer access is available. |
 | `OIDC_CLIENT_ID` | `keylime-dashboard` | Client id sent in every authorization request. The IdP must have a client registered under this name; set it if yours is registered differently. |
 | `OIDC_CLIENT_SECRET` | unset (optional) | Omit for a **public client**: the code exchange is protected by PKCE S256 (RFC 7636) and the ID-token verifier only accepts asymmetric algorithms, so no shared secret is needed. Set it for a confidential client. |
@@ -396,6 +396,12 @@ docker run --name keycloak-demo -d -p 8081:8080 \
     -e KEYCLOAK_ADMIN=admin -e KEYCLOAK_ADMIN_PASSWORD=admin \
     quay.io/keycloak/keycloak:26.0 start-dev
 ```
+
+Note: with rootless **podman** instead of docker, the container does not
+survive host reboots or user-session teardown — a zombie container can
+appear `Up` in `podman ps` while its runtime state is gone. Restart it
+(`podman restart keycloak-demo`, or run it under a systemd user unit)
+after a reboot if the IdP stops responding.
 
 **2. One-time setup** — realm, public client, and a test user. The same
 steps also work through the admin console at `http://localhost:8081`
