@@ -24,8 +24,10 @@ in `AppState` (`src/state.rs`) and `main.rs` (`src/main.rs`). The
 remaining work is repository-layer stubs and the feature handlers that
 depend on them.
 
-Last refreshed: 2026-12-03 (notification ingestion landed; previous
-refresh was 2026-12-02 at PR #165 after the OIDC wiring).
+Last refreshed: 2026-12-15 (live verification session against a dev
+deployment — SQLite persistence, mock Keylime fleet, local Keycloak
+demo IdP; FR-024 KPI source-unification fix shipped; previous
+refresh was 2026-12-03 after notification ingestion landed).
 
 ---
 
@@ -105,6 +107,38 @@ refresh was 2026-12-02 at PR #165 after the OIDC wiring).
   signed test fixtures (`test-data/generate_notification_fixtures.sh`
   + `examples/revocation_publisher.rs` — the keypair is gitignored so
   secret scanners never see a private key)
+- **Attestation summary KPI source unification (FR-024)** — `GET
+  /api/attestations/summary` previously mixed data sources: the verifier's
+  cumulative, range-agnostic `attestation_count` fed `total_successful`
+  while `total_failed`/`total_timed_out` came from range-filtered local
+  `attestation_results` counts, making the success rate meaningless and
+  contradicting the hourly timeline. All KPI counts now come from
+  `AttestationRepository::query_counts` via `attestation_kpi_counts()`,
+  shared by `get_summary()` and the `get_timeline()` fallback
+  (`src/api/handlers/attestations.rs`); the verifier counter is dropped
+  entirely and only `consecutive_attestation_failures` remains as a floor
+  for the failed count. Before/after against the mock fleet: Successful
+  165 → 11241, success rate 1.92% → ~57.1%; the summary cards now match
+  the summed timeline buckets. Handler tests plus an in-memory/SQLite
+  consistency contract cover the behavior
+
+**Verified end-to-end on 2026-12-15** against a live dev deployment
+(SQLite persistence, mock Keylime fleet from `test-data/verifier.json`,
+local Keycloak demo IdP — `quay.io/keycloak/keycloak:26.0`, realm
+`demo`, public client `keylime-dashboard`, user `demo`). No code was
+changed for these; they are confirmation of already-shipped features:
+
+- **OIDC login flow (SR-001/002/010)** — login → bootstrap role mapping
+  (`acr=1` → Admin) → authenticated API calls all work against the real
+  Keycloak container
+- **Revocation notification lifecycle (FR-096/097/100, SR-031)** —
+  webhook replay of the local signed fixtures, SQLite persistence across
+  restarts, `GET /api/alerts/notifications`, and
+  `PUT /api/alerts/notifications/{id}/read` (Operator+ RBAC enforced,
+  401 anonymous, 404 unknown id)
+- **`GET /api/attestations/failures` (FR-025)** — failure categorization
+  works end-to-end against the mock fleet and the local observation
+  pipeline
 
 ---
 
@@ -238,11 +272,16 @@ Note: these handlers also need to write through to Keylime (`POST/PUT/DELETE` on
 
 ### 4. Attestation Incidents & Pipeline (3 stub handlers + repository-layer stubs)
 
+Live-verified on 2026-12-15: `GET /api/attestations/incidents` returns
+HTTP 500 `not implemented`. The frontend renders a static placeholder
+for this box and never calls the incidents API — expected scaffolding,
+not a frontend bug.
+
 | Handler | File | Requirement |
 |---|---|---|
-| `list_incidents()` | `src/api/handlers/attestations.rs:298` | FR-026/027 -- correlated incidents |
-| `get_incident()` | `src/api/handlers/attestations.rs:303` | FR-027 -- root cause detail |
-| `rollback_from_incident()` | `src/api/handlers/attestations.rs:310` | FR-028 -- one-click rollback |
+| `list_incidents()` | `src/api/handlers/attestations.rs:322` | FR-026/027 -- correlated incidents |
+| `get_incident()` | `src/api/handlers/attestations.rs:327` | FR-027 -- root cause detail |
+| `rollback_from_incident()` | `src/api/handlers/attestations.rs:334` | FR-028 -- one-click rollback |
 
 Repository-layer state (blocks the handlers above):
 
@@ -251,7 +290,8 @@ Repository-layer state (blocks the handlers above):
 - **SQLite** (`src/repository/sqlite/attestation.rs`): `get_pipeline` (:140) is a stub;
   `correlate_incidents` (:161) and `get_incident` (:169) read from the
   `correlated_incidents` table — but nothing ever writes to that table, since no
-  correlation engine exists yet
+  correlation engine exists yet (live-verified: the table stays empty against
+  the mock fleet, so the API surfaces the 500 stubs above)
 
 ---
 
@@ -345,7 +385,8 @@ need publishers on the shared `EventBus` (`src/api/events.rs`).
    pipeline are done
 6. **Incident correlation** — repository `correlate_incidents`/`get_incident`/`get_pipeline`,
    a writer for the `correlated_incidents` table, then the 3 incident handlers
-   (FR-026/027/028)
+   (FR-026/027/028; live-verified still pending on 2026-12-15 — the
+   incidents API returns 500 and the table has no writer)
 7. ~~**WebSocket event streaming**~~ — **DONE for the subscription model +
    notifications channel** (FR-100); the remaining producers (KPIs,
    agents, alerts, policies) are follow-ups under FR-002/NFR-021
