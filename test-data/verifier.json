@@ -801,6 +801,42 @@
       "streamingInterval": 0
     },
     {
+      "uuid": "route-delete-agent-001",
+      "type": "http",
+      "documentation": "Delete an agent from the verifier (FR-019)",
+      "method": "delete",
+      "endpoint": "v2/agents/:id",
+      "responses": [
+        {
+          "uuid": "resp-route-delete-agent-001",
+          "body": "{\n  \"code\": 200,\n  \"status\": \"Success\",\n  \"results\": {}\n}",
+          "latency": 0,
+          "statusCode": 200,
+          "label": "Agent deleted",
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "bodyType": "INLINE",
+          "filePath": "",
+          "databucketID": "",
+          "sendFileAsBody": false,
+          "rules": [],
+          "rulesOperator": "OR",
+          "disableTemplating": false,
+          "fallbackTo404": false,
+          "default": true,
+          "crudKey": "id",
+          "callbacks": []
+        }
+      ],
+      "responseMode": null,
+      "streamingMode": null,
+      "streamingInterval": 0
+    },
+    {
       "uuid": "route-list-mbpolicies-001",
       "type": "http",
       "documentation": "List measured boot policies",

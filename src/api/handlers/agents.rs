@@ -1,11 +1,14 @@
 use axum::extract::{Path, Query, State};
-use axum::Json;
+use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::api::handlers::certificates::build_agent_cert_summaries;
 use crate::api::response::{ApiResponse, PaginatedResponse};
+use crate::audit::logger::{AuditEntryParams, AuditSeverity};
+use crate::auth::rbac::Permission;
+use crate::auth::service::AuthIdentity;
 use crate::error::{AppError, AppResult};
 use crate::models::agent::{AgentState, AgentSummary, AttestationMode};
 use crate::models::certificate::Certificate;
@@ -316,33 +319,50 @@ pub async fn search_agents(
 }
 
 /// POST /api/agents/:id/actions/:action -- Agent actions (FR-019).
+///
+/// Reactivate and Stop are Operator+ (SR-003). Delete is Admin-only
+/// per FR-019 and is served by its own route.
 pub async fn agent_action(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthIdentity>,
     Path((id, action)): Path<(Uuid, String)>,
 ) -> AppResult<Json<ApiResponse<()>>> {
     let id_str = id.to_string();
     match action.as_str() {
         "reactivate" => {
             state.keylime().reactivate_agent(&id_str).await?;
-            Ok(Json(ApiResponse::ok(())))
-        }
-        "delete" => {
-            state.keylime().delete_agent(&id_str).await?;
-            // Remember dashboard-initiated deletes so fleet
-            // reconciliation does not misreport them as external
-            // removals (FR-101).
-            state.recently_deleted_agents().record(&id_str);
+            record_agent_action(&state, &id_str, identity.actor(), "REACTIVATED").await;
             Ok(Json(ApiResponse::ok(())))
         }
         "stop" => {
             // Stop uses the same PUT endpoint with a different state
             state.keylime().reactivate_agent(&id_str).await?;
+            record_agent_action(&state, &id_str, identity.actor(), "STOPPED").await;
             Ok(Json(ApiResponse::ok(())))
         }
         _ => Err(AppError::BadRequest(format!(
-            "unknown action: {action}. Valid actions: reactivate, delete, stop"
+            "unknown action: {action}. Valid actions: reactivate, stop"
         ))),
     }
+}
+
+/// POST /api/agents/:id/actions/delete -- Delete an agent (Admin only, FR-019).
+///
+/// Removes the agent from the Keylime Verifier and records the delete
+/// in the recently-deleted set so fleet reconciliation does not
+/// misreport it as an external removal (FR-101). The action lands in
+/// the tamper-evident audit log with the authenticated actor
+/// (FR-042/SR-015).
+pub async fn delete_agent(
+    State(state): State<AppState>,
+    Extension(identity): Extension<AuthIdentity>,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<ApiResponse<()>>> {
+    let id_str = id.to_string();
+    state.keylime().delete_agent(&id_str).await?;
+    state.recently_deleted_agents().record(&id_str);
+    record_agent_action(&state, &id_str, identity.actor(), "DELETED").await;
+    Ok(Json(ApiResponse::ok(())))
 }
 
 /// POST /api/agents/bulk -- Bulk operations on selected agents (FR-016).
@@ -354,8 +374,20 @@ pub struct BulkActionRequest {
 
 pub async fn bulk_action(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthIdentity>,
     Json(body): Json<BulkActionRequest>,
 ) -> AppResult<Json<ApiResponse<serde_json::Value>>> {
+    // FR-019: deletion is Admin-only. The action arrives in the body,
+    // so the check lives here instead of route middleware; the denial
+    // is audited like any other RBAC decision (SR-003).
+    if body.action == "delete" && !identity.role().has_permission(Permission::Approve) {
+        record_denied_agent_action(&state, "agents/bulk delete", identity.actor()).await;
+        return Err(AppError::Forbidden(format!(
+            "role {:?} may not delete agents",
+            identity.role()
+        )));
+    }
+
     let mut succeeded = 0u64;
     let mut failed = 0u64;
 
@@ -366,7 +398,7 @@ pub async fn bulk_action(
             "delete" => {
                 let result = state.keylime().delete_agent(&id_str).await;
                 if result.is_ok() {
-                    // See agent_action: suppress FR-101 detection for
+                    // See delete_agent: suppress FR-101 detection for
                     // dashboard-initiated deletes.
                     state.recently_deleted_agents().record(&id_str);
                 }
@@ -386,12 +418,51 @@ pub async fn bulk_action(
         }
     }
 
+    let resource = body
+        .agent_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let result = format!(
+        "BULK {} ({}/{})",
+        body.action.to_uppercase(),
+        succeeded,
+        body.agent_ids.len()
+    );
+    record_agent_action(&state, &resource, identity.actor(), &result).await;
+
     Ok(Json(ApiResponse::ok(serde_json::json!({
         "action": body.action,
         "total": body.agent_ids.len(),
         "succeeded": succeeded,
         "failed": failed,
     }))))
+}
+
+/// Record an agent lifecycle action in the tamper-evident audit log.
+///
+/// Audit failures are logged but never fail the user-facing operation.
+async fn record_agent_action(state: &AppState, resource: &str, actor: &str, result: &str) {
+    let params =
+        AuditEntryParams::actor(actor, AuditSeverity::Info, "agent_action", resource, result);
+    if let Err(e) = state.audit.record(params).await {
+        tracing::warn!("failed to record audit entry for {resource}: {e}");
+    }
+}
+
+/// Record a denied bulk delete attempt (FR-019 Admin-only, SR-003).
+async fn record_denied_agent_action(state: &AppState, resource: &str, actor: &str) {
+    let params = AuditEntryParams::actor(
+        actor,
+        AuditSeverity::Warning,
+        "access_denied",
+        resource,
+        "FORBIDDEN (requires Approve)",
+    );
+    if let Err(e) = state.audit.record(params).await {
+        tracing::warn!("failed to record denied access audit entry for {resource}: {e}");
+    }
 }
 
 /// GET /api/agents/:id/timeline -- Attestation timeline (FR-020).
@@ -875,5 +946,195 @@ mod tests {
         let (ima, mb) = resolve_agent_policies(&agent, &[], &[]);
         assert!(ima.is_none());
         assert!(mb.is_none());
+    }
+
+    // ──────────────────────────────────────────────
+    // Agent action RBAC + audit (FR-019, FR-042)
+    // ──────────────────────────────────────────────
+
+    fn identity_with_role(role: crate::auth::rbac::Role) -> AuthIdentity {
+        AuthIdentity::authenticated(crate::auth::jwt::Claims {
+            sub: "actor@corp.example".to_string(),
+            role,
+            iat: 0,
+            exp: 0,
+            session_id: "agent-test-session".to_string(),
+            tenant_id: None,
+        })
+    }
+
+    fn test_state(verifier_addr: std::net::SocketAddr) -> AppState {
+        let config = crate::config::KeylimeConfig {
+            verifier_url: format!("http://{verifier_addr}"),
+            registrar_url: "http://localhost:3001".into(),
+            mtls: None,
+            timeout_secs: 5,
+            observation_interval_secs: 30,
+            circuit_breaker: Default::default(),
+        };
+        let client = crate::keylime::client::KeylimeClient::new(config).unwrap();
+        let repos = crate::repository::Repositories::in_memory();
+        AppState::new(
+            client,
+            repos.alert,
+            repos.attestation,
+            repos.policy,
+            repos.audit,
+            std::sync::Arc::new(crate::repository::InMemoryCacheBackend::new()),
+            None,
+            false,
+        )
+    }
+
+    /// Spawn an in-process Verifier answering agent mutations with 200.
+    async fn spawn_agent_verifier() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let answer = || async { axum::http::StatusCode::OK };
+        let app = axum::Router::new().route(
+            "/v2/agents/{name}",
+            axum::routing::put(answer).delete(answer),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        addr
+    }
+
+    async fn audit_actions(state: &AppState) -> Vec<(String, String, String)> {
+        state
+            .audit_repo
+            .query(&crate::repository::AuditFilter::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.action, entry.resource, entry.result))
+            .collect()
+    }
+
+    fn bulk_delete_request() -> BulkActionRequest {
+        BulkActionRequest {
+            agent_ids: vec![
+                Uuid::parse_str("a1b2c3d4-0000-1111-2222-333344445555").expect("valid uuid")
+            ],
+            action: "delete".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_by_operator_is_forbidden_and_audited() {
+        let addr = spawn_agent_verifier().await;
+        let state = test_state(addr);
+
+        let result = bulk_action(
+            State(state.clone()),
+            Extension(identity_with_role(crate::auth::rbac::Role::Operator)),
+            Json(bulk_delete_request()),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AppError::Forbidden(_))));
+        let entries = audit_actions(&state).await;
+        assert!(
+            entries.iter().any(
+                |(action, _, result)| action == "access_denied" && result.contains("FORBIDDEN")
+            ),
+            "the denied bulk delete must be audited, got: {entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_by_admin_audits_and_records_fr101() {
+        let addr = spawn_agent_verifier().await;
+        let state = test_state(addr);
+        let agent_id = "a1b2c3d4-0000-1111-2222-333344445555";
+
+        let response = bulk_action(
+            State(state.clone()),
+            Extension(identity_with_role(crate::auth::rbac::Role::Admin)),
+            Json(bulk_delete_request()),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .expect("bulk result");
+
+        assert_eq!(response["succeeded"], 1);
+        assert_eq!(response["failed"], 0);
+
+        assert!(
+            state.recently_deleted_agents().contains(agent_id),
+            "dashboard deletes must be recorded for FR-101 reconciliation"
+        );
+        let entries = audit_actions(&state).await;
+        assert!(
+            entries
+                .iter()
+                .any(|(action, resource, result)| action == "agent_action"
+                    && resource.contains(agent_id)
+                    && result.contains("BULK DELETE")),
+            "the bulk delete must be audited, got: {entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_agent_audits_and_records_fr101() {
+        let addr = spawn_agent_verifier().await;
+        let state = test_state(addr);
+        let agent_id = Uuid::parse_str("a1b2c3d4-0000-1111-2222-333344445555").unwrap();
+
+        let _ = delete_agent(
+            State(state.clone()),
+            Extension(identity_with_role(crate::auth::rbac::Role::Admin)),
+            Path(agent_id),
+        )
+        .await
+        .unwrap();
+
+        assert!(state
+            .recently_deleted_agents()
+            .contains("a1b2c3d4-0000-1111-2222-333344445555"));
+        let entries = audit_actions(&state).await;
+        assert!(
+            entries
+                .iter()
+                .any(|(action, resource, result)| action == "agent_action"
+                    && resource == "a1b2c3d4-0000-1111-2222-333344445555"
+                    && result == "DELETED"),
+            "the delete must be audited, got: {entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reactivate_and_stop_are_audited() {
+        let addr = spawn_agent_verifier().await;
+        let state = test_state(addr);
+        let agent_id = Uuid::parse_str("a1b2c3d4-0000-1111-2222-333344445555").unwrap();
+
+        let _ = agent_action(
+            State(state.clone()),
+            Extension(identity_with_role(crate::auth::rbac::Role::Operator)),
+            Path((agent_id, "reactivate".to_string())),
+        )
+        .await
+        .unwrap();
+        let _ = agent_action(
+            State(state.clone()),
+            Extension(identity_with_role(crate::auth::rbac::Role::Operator)),
+            Path((agent_id, "stop".to_string())),
+        )
+        .await
+        .unwrap();
+
+        let entries = audit_actions(&state).await;
+        assert!(entries
+            .iter()
+            .any(|(action, resource, result)| action == "agent_action"
+                && resource == "a1b2c3d4-0000-1111-2222-333344445555"
+                && result == "REACTIVATED"));
+        assert!(entries
+            .iter()
+            .any(|(action, resource, result)| action == "agent_action"
+                && resource == "a1b2c3d4-0000-1111-2222-333344445555"
+                && result == "STOPPED"));
     }
 }

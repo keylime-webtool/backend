@@ -330,6 +330,7 @@ request.
 | Export reports (CSV/PDF) | No | Yes | Yes |
 | Acknowledge/manage alerts | No | Yes | Yes |
 | Reactivate/stop agents, bulk actions | No | Yes | Yes |
+| Delete agents (per-agent and bulk) | No | No | Yes |
 | Update settings, SSH probes | No | Yes | Yes |
 | Create/edit/delete/rollback/approve policies | No | No | Yes |
 | Configure alert thresholds | No | No | Yes |

@@ -651,6 +651,16 @@ run_json_post_test "Bulk action (reactivate)" \
     "/api/agents/bulk" \
     "{\"agent_ids\":[\"${FAILED_ID}\"],\"action\":\"reactivate\"}" \
     ".data.action" "reactivate"
+
+# FR-019: agent deletion is Admin-only; the Operator token must be
+# rejected with 403 (and the denial audited).
+OPERATOR_TOKEN=$(mint_jwt "ci-operator" "operator" "curl-operator-session")
+ADMIN_HEADER=("${AUTH_HEADER[@]}")
+AUTH_HEADER=(-H "Authorization: Bearer ${OPERATOR_TOKEN}")
+run_stub_test "Operator delete agent rejected" "POST" \
+    "/api/agents/${HEALTHY_ID}/actions/delete"
+AUTH_HEADER=("${ADMIN_HEADER[@]}")
+run_post_test "Delete agent"                "/api/agents/${HEALTHY_ID}/actions/delete"
 echo ""
 
 # -- Alert endpoints --

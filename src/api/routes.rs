@@ -122,6 +122,15 @@ fn agent_routes(state: AppState) -> Router<AppState> {
                 .layer(middleware::from_fn_with_state(state.clone(), require_write)),
         )
         .route("/{id}", get(handlers::agents::get_agent))
+        // Agent actions: reactivate and stop are Operator+ (SR-003);
+        // delete is Admin-only (FR-019: "Delete" MUST NOT be available
+        // to the Operator role). The static /actions/delete route takes
+        // precedence over the generic /actions/{action} route.
+        .route(
+            "/{id}/actions/delete",
+            post(handlers::agents::delete_agent)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
+        )
         .route(
             "/{id}/actions/{action}",
             post(handlers::agents::agent_action)
