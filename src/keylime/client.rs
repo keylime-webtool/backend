@@ -808,4 +808,99 @@ mod tests {
         assert!(debug.contains("http://v:3000"));
         assert!(debug.contains("http://r:3001"));
     }
+
+    /// Spawn an in-process Verifier answering every allowlist and
+    /// measured-boot mutation with the given status.
+    async fn spawn_verifier(status: axum::http::StatusCode) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let answer = move || async move { status };
+        let app = axum::Router::new()
+            .route(
+                "/v2/allowlists/{name}",
+                axum::routing::post(answer).put(answer).delete(answer),
+            )
+            .route(
+                "/v2/mbpolicies/{name}",
+                axum::routing::post(answer).put(answer).delete(answer),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        addr
+    }
+
+    async fn client_for(addr: std::net::SocketAddr) -> KeylimeClient {
+        KeylimeClient::new(KeylimeConfig {
+            verifier_url: format!("http://{addr}"),
+            registrar_url: "http://localhost:3001".into(),
+            mtls: None,
+            timeout_secs: 5,
+            observation_interval_secs: 30,
+            circuit_breaker: Default::default(),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn policy_mutations_succeed_on_ok_response() {
+        let addr = spawn_verifier(axum::http::StatusCode::OK).await;
+        let client = client_for(addr).await;
+        let payload = serde_json::json!({"allowlist": "sha256:abc"});
+
+        client.create_policy("pol-1", &payload).await.unwrap();
+        client.update_policy("pol-1", &payload).await.unwrap();
+        client.delete_policy("pol-1").await.unwrap();
+        client.create_mb_policy("mb-1", &payload).await.unwrap();
+        client.update_mb_policy("mb-1", &payload).await.unwrap();
+        client.delete_mb_policy("mb-1").await.unwrap();
+
+        assert!(
+            client.verifier_available().await,
+            "successful mutations must not trip the circuit breaker"
+        );
+    }
+
+    #[tokio::test]
+    async fn verifier_not_found_maps_to_app_not_found() {
+        let addr = spawn_verifier(axum::http::StatusCode::NOT_FOUND).await;
+        let client = client_for(addr).await;
+
+        let err = client.delete_policy("ghost").await.unwrap_err();
+        assert!(matches!(err, AppError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn verifier_conflict_maps_to_app_conflict() {
+        let addr = spawn_verifier(axum::http::StatusCode::CONFLICT).await;
+        let client = client_for(addr).await;
+
+        let err = client
+            .create_policy("existing", &serde_json::json!({"allowlist": "x"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn verifier_bad_request_maps_to_app_bad_request() {
+        let addr = spawn_verifier(axum::http::StatusCode::BAD_REQUEST).await;
+        let client = client_for(addr).await;
+
+        let err = client
+            .update_policy("pol-1", &serde_json::json!({"allowlist": "x"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn verifier_server_error_maps_to_app_internal() {
+        let addr = spawn_verifier(axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
+        let client = client_for(addr).await;
+
+        let err = client
+            .update_mb_policy("mb-1", &serde_json::json!({"refstate": "x"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Internal(_)));
+    }
 }
