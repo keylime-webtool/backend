@@ -392,6 +392,20 @@ only the issuer URL changes.
 **1. Start Keycloak** (stands in for e.g. sso.redhat.com):
 
 ```bash
+bash scripts/deploy-keycloak.sh
+```
+
+The script is idempotent — it starts the container (podman preferred,
+docker as fallback), provisions the realm, public client, and test user
+described below, and prints the environment variables the backend
+needs. Use `--env-file keycloak.env` to also write them to a sourceable
+file, and see its header comment for overridable settings (port, realm,
+client id, credentials). If a zombie container from a torn-down user
+session still holds the port (the rootless-podman caveat below), re-run
+with `--clean` to kill the stale network helper and redeploy from
+scratch. The equivalent manual steps:
+
+```bash
 docker run --name keycloak-demo -d -p 8081:8080 \
     -e KEYCLOAK_ADMIN=admin -e KEYCLOAK_ADMIN_PASSWORD=admin \
     quay.io/keycloak/keycloak:26.0 start-dev
