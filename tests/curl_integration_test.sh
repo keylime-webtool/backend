@@ -451,6 +451,15 @@ if [ "$NO_MOCKS" = false ]; then
     export ANONYMOUS_VIEWER=true
     # SR-031: verify webhook envelope signatures against the fixture key.
     export NOTIFICATIONS_REVOCATION_CERT="${GIT_ROOT}/test-data/revocation_cert.pem"
+    # Keep the test backend hermetic: dev-shell exports for a live
+    # stack (Keycloak, real Verifier/Registrar, SQLite persistence)
+    # must not leak in — the login-stub test requires no IdP, the
+    # fleet assertions require the Mockoon mocks, and data must stay
+    # in-memory so runs never touch a dev database.
+    unset OIDC_ISSUER_URL OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_REDIRECT_URI
+    unset DATABASE_URL REDIS_URL
+    export KEYLIME_VERIFIER_URL="http://localhost:${VERIFIER_PORT}"
+    export KEYLIME_REGISTRAR_URL="http://localhost:${REGISTRAR_PORT}"
     RUST_LOG=info cargo run --quiet &
     BACKEND_PID=$!
 

@@ -258,7 +258,85 @@ mod tests {
     }
 
     // ──────────────────────────────────────────────
-    // 5. Behavioral equivalence: audit hash chain
+    // 5. Behavioral equivalence: version history, diff, rollback
+    // ──────────────────────────────────────────────
+
+    async fn assert_versioning_contract(repos: &Repositories, label: &str) {
+        let policy = make_test_policy("equiv-ver-1", "versioned");
+        repos.policy.create(&policy).await.unwrap();
+
+        let mut updated = policy.clone();
+        updated.content = Some("policy content\nadded line\n".into());
+        repos.policy.update("equiv-ver-1", &updated).await.unwrap();
+
+        let history = repos.policy.list_versions("equiv-ver-1").await.unwrap();
+        assert_eq!(
+            history.len(),
+            2,
+            "[{label}] create+update yield two versions"
+        );
+        assert_eq!(
+            history[0].version, 1,
+            "[{label}] history is version-ordered"
+        );
+        assert_eq!(history[1].version, 2, "[{label}]");
+
+        let diff = repos.policy.diff("equiv-ver-1", 1, 2).await.unwrap();
+        assert!(
+            diff.contains("+ added line"),
+            "[{label}] diff reports added lines: {diff}"
+        );
+
+        let unknown_version = repos.policy.diff("equiv-ver-1", 1, 9).await;
+        assert!(
+            unknown_version.is_err(),
+            "[{label}] diff against an unknown version must fail"
+        );
+
+        let restored = repos.policy.rollback("equiv-ver-1", 1).await.unwrap();
+        assert_eq!(
+            restored.version, 3,
+            "[{label}] rollback creates a new version"
+        );
+        assert_eq!(
+            restored.content.as_deref(),
+            Some("policy content"),
+            "[{label}] rollback restores the snapshot content"
+        );
+
+        let current = repos.policy.get("equiv-ver-1").await.unwrap().unwrap();
+        assert_eq!(current.version, 3, "[{label}] rollback updates the policy");
+
+        let unknown_rollback = repos.policy.rollback("equiv-ver-1", 9).await;
+        assert!(
+            unknown_rollback.is_err(),
+            "[{label}] rollback to an unknown version must fail"
+        );
+
+        let change = make_test_change("chg-eq-ver-1", "equiv-ver-1", "alice@example.com");
+        repos.policy.submit_for_approval(&change).await.unwrap();
+        let found = repos.policy.get_change("chg-eq-ver-1").await.unwrap();
+        assert!(
+            found.is_some(),
+            "[{label}] get_change finds submitted change"
+        );
+    }
+
+    #[tokio::test]
+    async fn versioning_equivalence_in_memory() {
+        let repos = Repositories::in_memory();
+        assert_versioning_contract(&repos, "in-memory").await;
+    }
+
+    #[tokio::test]
+    async fn versioning_equivalence_sqlite() {
+        let db = test_db().await;
+        let repos = db.repositories();
+        assert_versioning_contract(&repos, "sqlite").await;
+    }
+
+    // ──────────────────────────────────────────────
+    // 6. Behavioral equivalence: audit hash chain
     // ──────────────────────────────────────────────
 
     async fn assert_audit_chain_contract(audit: &Arc<dyn AuditRepository>, label: &str) {

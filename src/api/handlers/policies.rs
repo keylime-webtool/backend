@@ -839,4 +839,159 @@ mod tests {
         assert_eq!(approved.resource, "pol-1");
         assert_eq!(approved.result, "APPROVED");
     }
+
+    #[tokio::test]
+    async fn create_policy_rejects_blank_name() {
+        let state = test_state();
+        let result = create_policy(
+            State(state.clone()),
+            Extension(admin_identity("admin@corp.example")),
+            Json(CreatePolicyRequest {
+                name: "   ".into(),
+                kind: "ima".into(),
+                content: "line-a\n".into(),
+            }),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AppError::BadRequest(_))));
+        let stored = state.policy_repo.get("   ").await.unwrap();
+        assert!(stored.is_none(), "nothing must be persisted on rejection");
+    }
+
+    #[tokio::test]
+    async fn create_policy_rejects_unknown_kind() {
+        let state = test_state();
+        let result = create_policy(
+            State(state),
+            Extension(admin_identity("admin@corp.example")),
+            Json(CreatePolicyRequest {
+                name: "pol-x".into(),
+                kind: "bogus".into(),
+                content: "line-a\n".into(),
+            }),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AppError::BadRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn update_policy_unknown_policy_returns_not_found() {
+        let state = test_state();
+        let result = update_policy(
+            State(state),
+            Extension(admin_identity("admin@corp.example")),
+            Path("ghost-policy".to_string()),
+            Json(UpdatePolicyRequest {
+                content: "line-a\n".into(),
+            }),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AppError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn list_versions_returns_ordered_history() {
+        let state = test_state();
+        state
+            .policy_repo
+            .create(&make_policy("pol-1"))
+            .await
+            .unwrap();
+
+        let mut updated = make_policy("pol-1");
+        updated.content = Some("line-a\nline-b\n".into());
+        state.policy_repo.update("pol-1", &updated).await.unwrap();
+
+        let response = list_versions(State(state), Path("pol-1".to_string()))
+            .await
+            .unwrap()
+            .0
+            .data
+            .expect("history");
+
+        assert_eq!(response.len(), 2);
+        assert_eq!(response[0].version, 1);
+        assert_eq!(response[1].version, 2);
+    }
+
+    #[tokio::test]
+    async fn diff_versions_returns_added_lines() {
+        let state = test_state();
+        state
+            .policy_repo
+            .create(&make_policy("pol-1"))
+            .await
+            .unwrap();
+
+        let mut updated = make_policy("pol-1");
+        updated.content = Some("line-a\nline-b\n".into());
+        state.policy_repo.update("pol-1", &updated).await.unwrap();
+
+        let response = diff_versions(
+            State(state),
+            Path("pol-1".to_string()),
+            Query(DiffVersionsQuery { v1: 1, v2: 2 }),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .expect("diff");
+
+        assert!(response.contains("+ line-b"), "diff: {response}");
+    }
+
+    #[tokio::test]
+    async fn approve_change_unknown_change_returns_not_found() {
+        let state = test_state();
+        let result = approve_change(
+            State(state),
+            Extension(admin_identity("admin@corp.example")),
+            Path("chg-ghost".to_string()),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AppError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn approve_change_without_staged_content_is_rejected() {
+        let state = test_state();
+        state
+            .policy_repo
+            .create(&make_policy("pol-1"))
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        state
+            .policy_repo
+            .submit_for_approval(&PolicyChange {
+                id: "chg-no-content".to_string(),
+                policy_id: "pol-1".to_string(),
+                drafter: "admin@corp.example".to_string(),
+                approver: None,
+                status: ApprovalStatus::Draft,
+                previous_version: 1,
+                proposed_version: 2,
+                submitted_at: now,
+                expires_at: now,
+                approved_at: None,
+                staged_content: None,
+            })
+            .await
+            .unwrap();
+
+        let result = approve_change(
+            State(state),
+            Extension(admin_identity("admin@corp.example")),
+            Path("chg-no-content".to_string()),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AppError::BadRequest(_))));
+    }
 }
