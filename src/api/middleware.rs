@@ -361,6 +361,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn operator_cannot_delete_agent() {
+        let state = test_state(true);
+        let token = token_for(&state, Role::Operator).await;
+
+        // POST /api/agents/{id}/actions/delete requires Admin
+        // (FR-019: the Delete action must not be available to the
+        // Operator role).
+        let app = crate::api::routes::build_router(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/agents/a1b2c3d4-0000-1111-2222-333344445555/actions/delete")
+                    .method("POST")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let entries = state
+            .audit_repo
+            .query(&AuditFilter::default())
+            .await
+            .unwrap();
+        assert!(
+            entries.iter().any(|entry| entry.action == "access_denied"
+                && entry.resource.contains("/actions/delete")),
+            "the denied agent deletion must be audited (SR-003/SR-015)"
+        );
+    }
+
+    #[tokio::test]
     async fn operator_can_perform_write_operations() {
         let state = test_state(true);
         let token = token_for(&state, Role::Operator).await;
