@@ -6,6 +6,11 @@ on:
       - "v*"
   pull_request:
     branches: [main]
+  schedule:
+    # Weekly sweep: the RustSec advisory DB is updated daily, so advisories
+    # published after a merge must still be caught on main even when no
+    # dependency files change.
+    - cron: "0 6 * * 1"
   workflow_dispatch:
 
 jobs:
@@ -13,17 +18,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dorny/paths-filter@v4
-        id: changes
-        with:
-          filters: |
-            cargo:
-              - '**/Cargo.toml'
-              - '**/Cargo.lock'
-      - uses: actions-rs/audit-check@v1
-        if: steps.changes.outputs.cargo == 'true'
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Skip (no dependency changes)
-        if: steps.changes.outputs.cargo != 'true'
-        run: echo "No Cargo.toml/Cargo.lock changes — skipping security audit"
+      # The audit always runs: an unchanged Cargo.lock can still be flagged
+      # by newly published advisories, and the advisory DB changes daily.
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Run cargo audit
+        # Audits the committed Cargo.lock against a freshly fetched
+        # advisory DB and fails the job on any vulnerability. Deliberately
+        # NOT --deny warnings: advisories ignored in .cargo/audit.toml are
+        # documented risk acceptances and surface as warnings; --deny
+        # warnings would fail CI on them. Mirrors scripts/pre-commit.sh.
+        run: cargo audit
