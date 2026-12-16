@@ -48,6 +48,7 @@ mod tests {
             submitted_at: now,
             expires_at: now + Duration::days(7),
             approved_at: None,
+            staged_content: None,
         }
     }
 

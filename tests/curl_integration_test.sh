@@ -241,7 +241,7 @@ run_json_post_test() {
     local response
     response=$(curl -sf -X POST "${AUTH_HEADER[@]}" -H "Content-Type: application/json" \
         -d "$body" "${BACKEND_URL}${url}" 2>&1) || {
-        red "FAIL (HTTP error)"
+        red "FAIL (HTTP error): $response"
         FAILED=$((FAILED + 1))
         return
     }
@@ -277,6 +277,39 @@ run_put_test() {
     response=$(curl -sf -X PUT "${AUTH_HEADER[@]}" -H "Content-Type: application/json" \
         -d "$body" "${BACKEND_URL}${url}" 2>&1) || {
         red "FAIL (HTTP error)"
+        FAILED=$((FAILED + 1))
+        return
+    }
+
+    local actual
+    actual=$(echo "$response" | jq -r "$filter" 2>/dev/null) || {
+        red "FAIL (invalid JSON)"
+        FAILED=$((FAILED + 1))
+        return
+    }
+
+    if [ "$actual" = "$expected" ]; then
+        green "PASS"
+        PASSED=$((PASSED + 1))
+    else
+        red "FAIL (expected '${expected}', got '${actual}')"
+        FAILED=$((FAILED + 1))
+    fi
+}
+
+# Run a DELETE test case.
+run_delete_test() {
+    local name="$1"
+    local url="$2"
+    local filter="${3:-.success}"
+    local expected="${4:-true}"
+
+    TOTAL=$((TOTAL + 1))
+    printf "  %-55s " "$name"
+
+    local response
+    response=$(curl -sf -X DELETE "${AUTH_HEADER[@]}" "${BACKEND_URL}${url}" 2>&1) || {
+        red "FAIL (HTTP error): $response"
         FAILED=$((FAILED + 1))
         return
     }
@@ -807,18 +840,56 @@ run_stub_test "Get incident"          "GET"  "/api/attestations/incidents/${INCI
 run_stub_test "Rollback incident"     "POST" "/api/attestations/incidents/${INCIDENT_ID}/rollback"
 echo ""
 
-# -- Policy management (stubs) --
+# -- Policy management (FR-034/035/039) --
 echo "  Policy Management"
 echo "  -----------------"
-run_stub_test "Create policy"         "POST" "/api/policies" \
-    '{"name":"test-policy","kind":"ima","content":"..."}'
-run_stub_test "Update policy"         "PUT"  "/api/policies/production-v1" \
-    '{"content":"..."}'
-run_stub_test "Delete policy"         "DELETE" "/api/policies/production-v1"
-run_stub_test "List policy versions"  "GET"  "/api/policies/production-v1/versions"
-run_stub_test "Diff policy versions"  "GET"  "/api/policies/production-v1/diff"
-run_stub_test "Rollback policy"       "POST" "/api/policies/production-v1/rollback/1"
-run_stub_test "Approve policy change" "POST" "/api/policies/changes/change-001/approve"
+POLICY_NAME="ci-policy"
+run_json_post_test "Create policy" "/api/policies" \
+    "{\"name\":\"${POLICY_NAME}\",\"kind\":\"ima\",\"content\":\"line-a\\nline-b\\n\"}"
+run_stub_test "Create policy (empty name rejected)" "POST" "/api/policies" \
+    '{"name":"","kind":"ima","content":"..."}'
+
+TOTAL=$((TOTAL + 1))
+printf "  %-55s " "Stage policy update"
+STAGE_RESPONSE=$(curl -sf -X PUT "${AUTH_HEADER[@]}" -H "Content-Type: application/json" \
+    -d '{"content":"line-a\nline-c\n"}' \
+    "${BACKEND_URL}/api/policies/${POLICY_NAME}" 2>&1)
+CHANGE_STATUS=$(echo "$STAGE_RESPONSE" | jq -r '.data.status' 2>/dev/null)
+CHANGE_ID=$(echo "$STAGE_RESPONSE" | jq -r '.data.id' 2>/dev/null)
+if [ "$CHANGE_STATUS" = "pending_approval" ] && [ -n "$CHANGE_ID" ]; then
+    green "PASS"
+    PASSED=$((PASSED + 1))
+else
+    red "FAIL (expected pending_approval change id, got: ${STAGE_RESPONSE})"
+    FAILED=$((FAILED + 1))
+fi
+
+run_stub_test "Self-approval rejected (SR-018)" "POST" \
+    "/api/policies/changes/${CHANGE_ID}/approve" '{}'
+
+APPROVER_TOKEN=$(mint_jwt "ci-approver" "admin" "curl-approver-session")
+APPROVER_HEADER=(-H "Authorization: Bearer ${APPROVER_TOKEN}")
+TOTAL=$((TOTAL + 1))
+printf "  %-55s " "Approve policy change (two-person)"
+APPROVE_RESPONSE=$(curl -sf -X POST "${APPROVER_HEADER[@]}" \
+    -H "Content-Type: application/json" -d '{}' \
+    "${BACKEND_URL}/api/policies/changes/${CHANGE_ID}/approve" 2>&1)
+if [ "$(echo "$APPROVE_RESPONSE" | jq -r '.data.status' 2>/dev/null)" = "approved" ]; then
+    green "PASS"
+    PASSED=$((PASSED + 1))
+else
+    red "FAIL (expected approved, got: ${APPROVE_RESPONSE})"
+    FAILED=$((FAILED + 1))
+fi
+
+run_test "List policy versions" "/api/policies/${POLICY_NAME}/versions" \
+    "(.data | length) == 2" "true"
+run_test "Diff policy versions" "/api/policies/${POLICY_NAME}/diff?v1=1&v2=2" \
+    ".data | contains(\"+ line-c\")" "true"
+run_post_test "Rollback policy" "/api/policies/${POLICY_NAME}/rollback/1" \
+    ".data.version" "3"
+
+run_delete_test "Delete policy" "/api/policies/${POLICY_NAME}"
 echo ""
 
 # -- Compliance export (stub) --

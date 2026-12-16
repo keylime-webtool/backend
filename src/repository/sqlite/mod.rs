@@ -71,6 +71,24 @@ CREATE TABLE IF NOT EXISTS policy_changes (
     approved_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS policy_change_content (
+    change_id TEXT PRIMARY KEY NOT NULL,
+    content TEXT
+);
+
+CREATE TABLE IF NOT EXISTS policy_versions (
+    policy_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    checksum TEXT NOT NULL,
+    entry_count INTEGER NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    content TEXT,
+    PRIMARY KEY (policy_id, version)
+);
+
 CREATE TABLE IF NOT EXISTS audit_entries (
     id INTEGER PRIMARY KEY NOT NULL,
     timestamp TEXT NOT NULL,

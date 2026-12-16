@@ -405,6 +405,222 @@
       "streamingInterval": 0
     },
     {
+      "uuid": "route-create-policy-001",
+      "type": "http",
+      "documentation": "Upload a new runtime policy (allowlist)",
+      "method": "post",
+      "endpoint": "v2/allowlists/:name",
+      "responses": [
+        {
+          "uuid": "resp-create-policy-001",
+          "body": "{\n  \"code\": 200,\n  \"status\": \"Success\",\n  \"results\": {}\n}",
+          "latency": 0,
+          "statusCode": 200,
+          "label": "Policy uploaded",
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "bodyType": "INLINE",
+          "filePath": "",
+          "databucketID": "",
+          "sendFileAsBody": false,
+          "rules": [],
+          "rulesOperator": "OR",
+          "disableTemplating": false,
+          "fallbackTo404": false,
+          "default": true,
+          "crudKey": "id",
+          "callbacks": []
+        }
+      ],
+      "responseMode": null,
+      "streamingMode": null,
+      "streamingInterval": 0
+    },
+    {
+      "uuid": "route-update-policy-001",
+      "type": "http",
+      "documentation": "Update an existing runtime policy (allowlist)",
+      "method": "put",
+      "endpoint": "v2/allowlists/:name",
+      "responses": [
+        {
+          "uuid": "resp-update-policy-001",
+          "body": "{\n  \"code\": 200,\n  \"status\": \"Success\",\n  \"results\": {}\n}",
+          "latency": 0,
+          "statusCode": 200,
+          "label": "Policy updated",
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "bodyType": "INLINE",
+          "filePath": "",
+          "databucketID": "",
+          "sendFileAsBody": false,
+          "rules": [],
+          "rulesOperator": "OR",
+          "disableTemplating": false,
+          "fallbackTo404": false,
+          "default": true,
+          "crudKey": "id",
+          "callbacks": []
+        }
+      ],
+      "responseMode": null,
+      "streamingMode": null,
+      "streamingInterval": 0
+    },
+    {
+      "uuid": "route-delete-policy-001",
+      "type": "http",
+      "documentation": "Delete a runtime policy (allowlist)",
+      "method": "delete",
+      "endpoint": "v2/allowlists/:name",
+      "responses": [
+        {
+          "uuid": "resp-delete-policy-001",
+          "body": "{\n  \"code\": 200,\n  \"status\": \"Success\",\n  \"results\": {}\n}",
+          "latency": 0,
+          "statusCode": 200,
+          "label": "Policy deleted",
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "bodyType": "INLINE",
+          "filePath": "",
+          "databucketID": "",
+          "sendFileAsBody": false,
+          "rules": [],
+          "rulesOperator": "OR",
+          "disableTemplating": false,
+          "fallbackTo404": false,
+          "default": true,
+          "crudKey": "id",
+          "callbacks": []
+        }
+      ],
+      "responseMode": null,
+      "streamingMode": null,
+      "streamingInterval": 0
+    },
+    {
+      "uuid": "route-create-mbpolicy-001",
+      "type": "http",
+      "documentation": "Upload a new measured boot policy",
+      "method": "post",
+      "endpoint": "v2/mbpolicies/:name",
+      "responses": [
+        {
+          "uuid": "resp-create-mbpolicy-001",
+          "body": "{\n  \"code\": 200,\n  \"status\": \"Success\",\n  \"results\": {}\n}",
+          "latency": 0,
+          "statusCode": 200,
+          "label": "MB policy uploaded",
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "bodyType": "INLINE",
+          "filePath": "",
+          "databucketID": "",
+          "sendFileAsBody": false,
+          "rules": [],
+          "rulesOperator": "OR",
+          "disableTemplating": false,
+          "fallbackTo404": false,
+          "default": true,
+          "crudKey": "id",
+          "callbacks": []
+        }
+      ],
+      "responseMode": null,
+      "streamingMode": null,
+      "streamingInterval": 0
+    },
+    {
+      "uuid": "route-update-mbpolicy-001",
+      "type": "http",
+      "documentation": "Update an existing measured boot policy",
+      "method": "put",
+      "endpoint": "v2/mbpolicies/:name",
+      "responses": [
+        {
+          "uuid": "resp-update-mbpolicy-001",
+          "body": "{\n  \"code\": 200,\n  \"status\": \"Success\",\n  \"results\": {}\n}",
+          "latency": 0,
+          "statusCode": 200,
+          "label": "MB policy updated",
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "bodyType": "INLINE",
+          "filePath": "",
+          "databucketID": "",
+          "sendFileAsBody": false,
+          "rules": [],
+          "rulesOperator": "OR",
+          "disableTemplating": false,
+          "fallbackTo404": false,
+          "default": true,
+          "crudKey": "id",
+          "callbacks": []
+        }
+      ],
+      "responseMode": null,
+      "streamingMode": null,
+      "streamingInterval": 0
+    },
+    {
+      "uuid": "route-delete-mbpolicy-001",
+      "type": "http",
+      "documentation": "Delete a measured boot policy",
+      "method": "delete",
+      "endpoint": "v2/mbpolicies/:name",
+      "responses": [
+        {
+          "uuid": "resp-delete-mbpolicy-001",
+          "body": "{\n  \"code\": 200,\n  \"status\": \"Success\",\n  \"results\": {}\n}",
+          "latency": 0,
+          "statusCode": 200,
+          "label": "MB policy deleted",
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "bodyType": "INLINE",
+          "filePath": "",
+          "databucketID": "",
+          "sendFileAsBody": false,
+          "rules": [],
+          "rulesOperator": "OR",
+          "disableTemplating": false,
+          "fallbackTo404": false,
+          "default": true,
+          "crudKey": "id",
+          "callbacks": []
+        }
+      ],
+      "responseMode": null,
+      "streamingMode": null,
+      "streamingInterval": 0
+    },
+    {
       "uuid": "route-agent-pcrs-001",
       "type": "http",
       "documentation": "PCR values for an agent (FR-021/022)",

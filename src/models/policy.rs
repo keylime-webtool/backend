@@ -83,6 +83,10 @@ pub struct PolicyChange {
     pub submitted_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub approved_at: Option<DateTime<Utc>>,
+    /// The proposed policy content, applied only after approval
+    /// (FR-039 two-person rule).
+    #[serde(default)]
+    pub staged_content: Option<String>,
 }
 
 /// Impact analysis result (FR-038).

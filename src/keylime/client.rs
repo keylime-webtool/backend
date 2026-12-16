@@ -269,11 +269,26 @@ impl KeylimeClient {
         Ok(resp.results)
     }
 
-    /// DELETE /v2/agents/{agent_id} -- remove agent from verifier (FR-019).
-    pub async fn delete_agent(&self, agent_id: &str) -> AppResult<()> {
+    /// Issue a mutating Verifier request through the circuit breaker.
+    ///
+    /// Transport failures trip the breaker; HTTP error statuses map
+    /// to the closest application error (404 → NotFound, 409 →
+    /// Conflict, 400 → BadRequest, anything else → Internal).
+    async fn send_verifier_mutation<P>(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        body: Option<&P>,
+    ) -> AppResult<()>
+    where
+        P: serde::Serialize,
+    {
         self.check_circuit().await?;
-        let url = format!("{}/v2/agents/{}", self.verifier_url, agent_id);
-        let resp = match self.http.delete(&url).send().await {
+        let mut request = self.http.request(method, url);
+        if let Some(payload) = body {
+            request = request.json(payload);
+        }
+        let resp = match request.send().await {
             Ok(r) => {
                 self.verifier_circuit.record_success().await;
                 r
@@ -283,44 +298,67 @@ impl KeylimeClient {
                 return Err(e.into());
             }
         };
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(AppError::NotFound(format!(
-                "Keylime API returned {status}: {body}"
-            )));
+        if resp.status().is_success() {
+            return Ok(());
         }
-        Ok(())
+        Err(verifier_status_error(resp).await)
+    }
+
+    /// DELETE /v2/agents/{agent_id} -- remove agent from verifier (FR-019).
+    pub async fn delete_agent(&self, agent_id: &str) -> AppResult<()> {
+        let url = format!("{}/v2/agents/{}", self.verifier_url, agent_id);
+        self.send_verifier_mutation(reqwest::Method::DELETE, &url, None::<&serde_json::Value>)
+            .await
     }
 
     /// PUT /v2/agents/{agent_id} -- reactivate agent (FR-019).
     pub async fn reactivate_agent(&self, agent_id: &str) -> AppResult<()> {
-        self.check_circuit().await?;
         let url = format!("{}/v2/agents/{}", self.verifier_url, agent_id);
-        let resp = match self
-            .http
-            .put(&url)
-            .json(&serde_json::json!({}))
-            .send()
+        let body = serde_json::json!({});
+        self.send_verifier_mutation(reqwest::Method::PUT, &url, Some(&body))
             .await
-        {
-            Ok(r) => {
-                self.verifier_circuit.record_success().await;
-                r
-            }
-            Err(e) => {
-                self.verifier_circuit.record_failure().await;
-                return Err(e.into());
-            }
-        };
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(AppError::NotFound(format!(
-                "Keylime API returned {status}: {body}"
-            )));
-        }
-        Ok(())
+    }
+
+    /// POST /v2/allowlists/{name} -- upload a new IMA runtime policy.
+    pub async fn create_policy(&self, name: &str, body: &serde_json::Value) -> AppResult<()> {
+        let url = format!("{}/v2/allowlists/{}", self.verifier_url, name);
+        self.send_verifier_mutation(reqwest::Method::POST, &url, Some(body))
+            .await
+    }
+
+    /// PUT /v2/allowlists/{name} -- update an existing IMA runtime policy.
+    pub async fn update_policy(&self, name: &str, body: &serde_json::Value) -> AppResult<()> {
+        let url = format!("{}/v2/allowlists/{}", self.verifier_url, name);
+        self.send_verifier_mutation(reqwest::Method::PUT, &url, Some(body))
+            .await
+    }
+
+    /// DELETE /v2/allowlists/{name} -- remove an IMA runtime policy.
+    pub async fn delete_policy(&self, name: &str) -> AppResult<()> {
+        let url = format!("{}/v2/allowlists/{}", self.verifier_url, name);
+        self.send_verifier_mutation(reqwest::Method::DELETE, &url, None::<&serde_json::Value>)
+            .await
+    }
+
+    /// POST /v2/mbpolicies/{name} -- upload a new measured boot policy.
+    pub async fn create_mb_policy(&self, name: &str, body: &serde_json::Value) -> AppResult<()> {
+        let url = format!("{}/v2/mbpolicies/{}", self.verifier_url, name);
+        self.send_verifier_mutation(reqwest::Method::POST, &url, Some(body))
+            .await
+    }
+
+    /// PUT /v2/mbpolicies/{name} -- update an existing measured boot policy.
+    pub async fn update_mb_policy(&self, name: &str, body: &serde_json::Value) -> AppResult<()> {
+        let url = format!("{}/v2/mbpolicies/{}", self.verifier_url, name);
+        self.send_verifier_mutation(reqwest::Method::PUT, &url, Some(body))
+            .await
+    }
+
+    /// DELETE /v2/mbpolicies/{name} -- remove a measured boot policy.
+    pub async fn delete_mb_policy(&self, name: &str) -> AppResult<()> {
+        let url = format!("{}/v2/mbpolicies/{}", self.verifier_url, name);
+        self.send_verifier_mutation(reqwest::Method::DELETE, &url, None::<&serde_json::Value>)
+            .await
     }
 
     // -----------------------------------------------------------------------
@@ -488,6 +526,20 @@ fn extract_agent<T: serde::de::DeserializeOwned>(
         .map_err(|e| AppError::Internal(format!("failed to parse agent data: {e}")))?;
     set_id(&mut agent, agent_id.to_string());
     Ok(agent)
+}
+
+/// Translate a non-success Verifier mutation response into an
+/// application error, preserving the response body for diagnostics.
+async fn verifier_status_error(resp: reqwest::Response) -> AppError {
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    let message = format!("Keylime API returned {status}: {body}");
+    match status {
+        400 => AppError::BadRequest(message),
+        404 => AppError::NotFound(message),
+        409 => AppError::Conflict(message),
+        _ => AppError::Internal(message),
+    }
 }
 
 impl std::fmt::Debug for KeylimeClient {
