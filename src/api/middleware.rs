@@ -326,6 +326,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_admin_cannot_approve_policy_change() {
+        let state = test_state(true);
+        let token = token_for(&state, Role::Operator).await;
+
+        // POST /api/policies/changes/{id}/approve requires Admin
+        // (SR-003/SR-021) — the single-Admin rule does not weaken RBAC.
+        let app = crate::api::routes::build_router(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/policies/changes/chg-1/approve")
+                    .method("POST")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let entries = state
+            .audit_repo
+            .query(&AuditFilter::default())
+            .await
+            .unwrap();
+        assert!(
+            entries.iter().any(|entry| entry.action == "access_denied"
+                && entry
+                    .resource
+                    .contains("/api/policies/changes/chg-1/approve")),
+            "the denied approval attempt must be audited (SR-003/SR-015)"
+        );
+    }
+
+    #[tokio::test]
     async fn operator_can_perform_write_operations() {
         let state = test_state(true);
         let token = token_for(&state, Role::Operator).await;

@@ -4,6 +4,7 @@ use sqlx::{Row, SqlitePool};
 
 use crate::error::{AppError, AppResult};
 use crate::models::policy::{ApprovalStatus, Policy, PolicyChange};
+use crate::repository::policy::line_diff;
 use crate::repository::PolicyRepository;
 
 pub struct SqlitePolicyRepository {
@@ -13,6 +14,48 @@ pub struct SqlitePolicyRepository {
 impl SqlitePolicyRepository {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
+    }
+
+    async fn save_version_snapshot(&self, policy: &Policy) -> AppResult<()> {
+        let kind = serialize_enum(&policy.kind);
+        sqlx::query(
+            "INSERT OR REPLACE INTO policy_versions \
+             (policy_id, version, name, kind, checksum, entry_count, updated_by, updated_at, content) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&policy.id)
+        .bind(policy.version as i32)
+        .bind(&policy.name)
+        .bind(&kind)
+        .bind(&policy.checksum)
+        .bind(policy.entry_count as i64)
+        .bind(&policy.updated_by)
+        .bind(policy.updated_at.to_rfc3339())
+        .bind(&policy.content)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn version_content(&self, id: &str, version: u32) -> AppResult<Option<String>> {
+        let row =
+            sqlx::query("SELECT content FROM policy_versions WHERE policy_id = ? AND version = ?")
+                .bind(id)
+                .bind(version as i32)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or_else(|| {
+                    AppError::NotFound(format!("policy {id} version {version} not found"))
+                })?;
+        Ok(row.get("content"))
+    }
+
+    async fn load_staged_content(&self, change_id: &str) -> AppResult<Option<String>> {
+        let row = sqlx::query("SELECT content FROM policy_change_content WHERE change_id = ?")
+            .bind(change_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|row| row.get("content")))
     }
 }
 
@@ -70,6 +113,27 @@ fn row_to_policy_change(row: &sqlx::sqlite::SqliteRow) -> PolicyChange {
         approved_at: row
             .get::<Option<&str>, _>("approved_at")
             .map(|s| s.parse::<DateTime<Utc>>().expect("valid timestamp")),
+        staged_content: None,
+    }
+}
+
+fn row_to_policy_version(row: &sqlx::sqlite::SqliteRow) -> Policy {
+    let timestamp = row
+        .get::<&str, _>("updated_at")
+        .parse::<DateTime<Utc>>()
+        .expect("valid timestamp");
+    Policy {
+        id: row.get("policy_id"),
+        name: row.get("name"),
+        kind: parse_enum(row.get::<&str, _>("kind")),
+        version: row.get::<i32, _>("version") as u32,
+        checksum: row.get("checksum"),
+        entry_count: row.get::<i64, _>("entry_count") as u64,
+        assigned_agents: 0,
+        created_at: timestamp,
+        updated_at: timestamp,
+        updated_by: row.get("updated_by"),
+        content: row.get("content"),
     }
 }
 
@@ -104,6 +168,7 @@ impl PolicyRepository for SqlitePolicyRepository {
             AppError::Database(e)
         })?;
 
+        self.save_version_snapshot(policy).await?;
         Ok(policy.clone())
     }
 
@@ -159,36 +224,101 @@ impl PolicyRepository for SqlitePolicyRepository {
         let mut result = policy.clone();
         result.version = new_version;
         result.updated_at = now;
+        self.save_version_snapshot(&result).await?;
         Ok(result)
     }
 
     async fn delete(&self, id: &str) -> AppResult<()> {
+        let mut tx = self.pool.begin().await?;
+
         let result = sqlx::query("DELETE FROM policies WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
 
         if result.rows_affected() == 0 {
             return Err(AppError::NotFound(format!("policy {id} not found")));
         }
+
+        sqlx::query("DELETE FROM policy_versions WHERE policy_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
         Ok(())
     }
 
-    async fn list_versions(&self, _id: &str) -> AppResult<Vec<Policy>> {
-        Err(AppError::Internal("not implemented".into()))
+    async fn list_versions(&self, id: &str) -> AppResult<Vec<Policy>> {
+        let rows =
+            sqlx::query("SELECT * FROM policy_versions WHERE policy_id = ? ORDER BY version ASC")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?;
+
+        Ok(rows.iter().map(row_to_policy_version).collect())
     }
 
-    async fn diff(&self, _id: &str, _v1: u32, _v2: u32) -> AppResult<String> {
-        Err(AppError::Internal("not implemented".into()))
+    async fn diff(&self, id: &str, v1: u32, v2: u32) -> AppResult<String> {
+        let old = self.version_content(id, v1).await?;
+        let new = self.version_content(id, v2).await?;
+        Ok(line_diff(old.as_deref(), new.as_deref()))
     }
 
-    async fn rollback(&self, _id: &str, _version: u32) -> AppResult<Policy> {
-        Err(AppError::Internal("not implemented".into()))
+    async fn rollback(&self, id: &str, version: u32) -> AppResult<Policy> {
+        let mut tx = self.pool.begin().await?;
+
+        let snapshot =
+            sqlx::query("SELECT * FROM policy_versions WHERE policy_id = ? AND version = ?")
+                .bind(id)
+                .bind(version as i32)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| {
+                    AppError::NotFound(format!("policy {id} version {version} not found"))
+                })?;
+
+        let restored = row_to_policy_version(&snapshot);
+
+        let current = sqlx::query("SELECT version FROM policies WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("policy {id} not found")))?;
+
+        let new_version = current.get::<i32, _>("version") as u32 + 1;
+        let now = Utc::now();
+        let kind = serialize_enum(&restored.kind);
+
+        sqlx::query(
+            "UPDATE policies SET name = ?, kind = ?, version = ?, checksum = ?, \
+             entry_count = ?, content = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&restored.name)
+        .bind(&kind)
+        .bind(new_version as i32)
+        .bind(&restored.checksum)
+        .bind(restored.entry_count as i64)
+        .bind(&restored.content)
+        .bind(&restored.updated_by)
+        .bind(now.to_rfc3339())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        let mut rolled_back = restored;
+        rolled_back.version = new_version;
+        rolled_back.updated_at = now;
+        self.save_version_snapshot(&rolled_back).await?;
+        Ok(rolled_back)
     }
 
     async fn submit_for_approval(&self, change: &PolicyChange) -> AppResult<PolicyChange> {
-        let now = Utc::now();
         let status = serialize_enum(&ApprovalStatus::PendingApproval);
+
+        let mut tx = self.pool.begin().await?;
 
         sqlx::query(
             "INSERT INTO policy_changes (id, policy_id, drafter, approver, status, \
@@ -202,16 +332,37 @@ impl PolicyRepository for SqlitePolicyRepository {
         .bind(&status)
         .bind(change.previous_version as i32)
         .bind(change.proposed_version as i32)
-        .bind(now.to_rfc3339())
+        .bind(change.submitted_at.to_rfc3339())
         .bind(change.expires_at.to_rfc3339())
         .bind(change.approved_at.map(|t| t.to_rfc3339()))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+
+        sqlx::query("INSERT INTO policy_change_content (change_id, content) VALUES (?, ?)")
+            .bind(&change.id)
+            .bind(&change.staged_content)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
 
         let mut stored = change.clone();
         stored.status = ApprovalStatus::PendingApproval;
-        stored.submitted_at = now;
         Ok(stored)
+    }
+
+    async fn get_change(&self, change_id: &str) -> AppResult<Option<PolicyChange>> {
+        let row = sqlx::query("SELECT * FROM policy_changes WHERE id = ?")
+            .bind(change_id)
+            .fetch_optional(&self.pool)
+            .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut change = row_to_policy_change(&row);
+        change.staged_content = self.load_staged_content(change_id).await?;
+        Ok(Some(change))
     }
 
     async fn approve(&self, change_id: &str, approver: &str) -> AppResult<PolicyChange> {
@@ -225,12 +376,10 @@ impl PolicyRepository for SqlitePolicyRepository {
 
         let change = row_to_policy_change(&row);
 
-        if change.drafter == approver {
-            return Err(AppError::Forbidden(
-                "drafter cannot approve their own change (SR-018)".into(),
-            ));
-        }
-
+        // Approval is a single-Admin operation (SR-003/SR-021): the
+        // drafter may approve their own change. The status check
+        // remains as the hook for optional external change-management
+        // gating (FR-041).
         if change.status != ApprovalStatus::PendingApproval {
             return Err(AppError::BadRequest(format!(
                 "change is in {:?} status, expected pending_approval",
@@ -257,6 +406,7 @@ impl PolicyRepository for SqlitePolicyRepository {
         result.status = ApprovalStatus::Approved;
         result.approver = Some(approver.to_string());
         result.approved_at = Some(now);
+        result.staged_content = self.load_staged_content(change_id).await?;
         Ok(result)
     }
 }
@@ -299,6 +449,7 @@ mod tests {
             submitted_at: now,
             expires_at: now + Duration::days(7),
             approved_at: None,
+            staged_content: None,
         }
     }
 
@@ -395,14 +546,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlite_approve_rejects_self_approval() {
+    async fn sqlite_approve_allows_self_approval() {
         let db = test_db().await;
         let repo: Arc<dyn PolicyRepository> = Arc::new(db.policy_repo());
         let change = make_test_change("chg-1", "pol-1", "alice@example.com");
 
         repo.submit_for_approval(&change).await.unwrap();
-        let result = repo.approve("chg-1", "alice@example.com").await;
-        assert!(result.is_err());
+        let approved = repo.approve("chg-1", "alice@example.com").await.unwrap();
+
+        assert_eq!(approved.status, ApprovalStatus::Approved);
+        assert_eq!(approved.approver.as_deref(), Some("alice@example.com"));
     }
 
     #[tokio::test]
@@ -412,5 +565,119 @@ mod tests {
         let policy = make_test_policy("nonexistent", "phantom");
         let result = repo.update("nonexistent", &policy).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn sqlite_update_creates_version_history() {
+        let db = test_db().await;
+        let repo = db.policy_repo();
+        let policy = make_test_policy("pol-1", "ima-production");
+        repo.create(&policy).await.unwrap();
+
+        let mut updated = policy.clone();
+        updated.content = Some("new content".into());
+        repo.update("pol-1", &updated).await.unwrap();
+
+        let history = repo.list_versions("pol-1").await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].version, 1);
+        assert_eq!(history[1].version, 2);
+    }
+
+    #[tokio::test]
+    async fn sqlite_diff_reports_added_and_removed_lines() {
+        let db = test_db().await;
+        let repo = db.policy_repo();
+        let policy = make_test_policy("pol-1", "ima-production");
+        repo.create(&policy).await.unwrap();
+
+        let mut updated = policy.clone();
+        updated.content = Some("keep\nremoved\nadded\n".into());
+        repo.update("pol-1", &updated).await.unwrap();
+
+        let diff = repo.diff("pol-1", 1, 2).await.unwrap();
+        assert!(diff.contains("- policy content"), "removed line: {diff}");
+        assert!(diff.contains("+ added"), "added line: {diff}");
+        assert!(diff.contains("+ keep"), "kept line is new here: {diff}");
+        assert!(
+            !diff.contains("- keep"),
+            "kept line must not be removed: {diff}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_diff_unknown_version_returns_not_found() {
+        let db = test_db().await;
+        let repo = db.policy_repo();
+        repo.create(&make_test_policy("pol-1", "ima-production"))
+            .await
+            .unwrap();
+
+        let result = repo.diff("pol-1", 1, 9).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn sqlite_rollback_restores_previous_content_as_new_version() {
+        let db = test_db().await;
+        let repo = db.policy_repo();
+        let policy = make_test_policy("pol-1", "ima-production");
+        repo.create(&policy).await.unwrap();
+
+        let mut updated = policy.clone();
+        updated.content = Some("changed".into());
+        repo.update("pol-1", &updated).await.unwrap();
+
+        let restored = repo.rollback("pol-1", 1).await.unwrap();
+        assert_eq!(restored.version, 3);
+        assert_eq!(restored.content.as_deref(), Some("policy content"));
+
+        let current = repo.get("pol-1").await.unwrap().unwrap();
+        assert_eq!(current.version, 3);
+        assert_eq!(current.content.as_deref(), Some("policy content"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_rollback_unknown_version_returns_not_found() {
+        let db = test_db().await;
+        let repo = db.policy_repo();
+        repo.create(&make_test_policy("pol-1", "ima-production"))
+            .await
+            .unwrap();
+
+        let result = repo.rollback("pol-1", 9).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn sqlite_get_change_returns_staged_content() {
+        let db = test_db().await;
+        let repo = db.policy_repo();
+        let mut change = make_test_change("chg-1", "pol-1", "alice@example.com");
+        change.staged_content = Some("updated content".into());
+
+        repo.submit_for_approval(&change).await.unwrap();
+        let found = repo.get_change("chg-1").await.unwrap().unwrap();
+        assert_eq!(found.staged_content.as_deref(), Some("updated content"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_get_change_unknown_returns_none() {
+        let db = test_db().await;
+        let repo = db.policy_repo();
+        let found = repo.get_change("unknown").await.unwrap();
+        assert!(found.is_none());
+    }
+
+    #[tokio::test]
+    async fn sqlite_approve_returns_staged_content() {
+        let db = test_db().await;
+        let repo = db.policy_repo();
+        let mut change = make_test_change("chg-1", "pol-1", "alice@example.com");
+        change.staged_content = Some("updated content".into());
+        repo.submit_for_approval(&change).await.unwrap();
+
+        let approved = repo.approve("chg-1", "bob@example.com").await.unwrap();
+        assert_eq!(approved.staged_content.as_deref(), Some("updated content"));
     }
 }

@@ -2,15 +2,15 @@
 
 ## Pending Implementation -- Keylime Webtool Backend
 
-### Current Status: ~84% of route handlers fully implemented (67/80)
+### Current Status: ~93% of route handlers fully implemented (74/80)
 
 Of the 80 HTTP route handlers registered in `src/api/routes.rs`:
 
-- **67 fully implemented** (the 62 previously done plus the
-  notification list/mark-read handlers and the revocation webhook
-  receiver; the demo-login endpoint was removed once the frontend
-  dropped the affordance)
-- **11 stubs** returning `500 not implemented` (policy CRUD, incidents, alert thresholds, compliance export)
+- **74 fully implemented** (the 67 previously done plus the seven
+  policy-management handlers: create/update/delete, version history,
+  version diff, rollback, and change approval)
+- **5 stubs** returning `500 not implemented` (attestation incidents,
+  alert thresholds, compliance export)
 - **3 placeholders** returning valid JSON with `"status": "not_configured"` (see section 6)
 - **1 WebSocket handler** with a real subscription model (section 7)
 
@@ -24,10 +24,11 @@ in `AppState` (`src/state.rs`) and `main.rs` (`src/main.rs`). The
 remaining work is repository-layer stubs and the feature handlers that
 depend on them.
 
-Last refreshed: 2026-12-15 (live verification session against a dev
-deployment — SQLite persistence, mock Keylime fleet, local Keycloak
-demo IdP; FR-024 KPI source-unification fix shipped; previous
-refresh was 2026-12-03 after notification ingestion landed).
+Last refreshed: 2026-12-16 (policy management shipped: FR-034/035
+handlers, repository versioning in both backends, Keylime
+write-through; the spec removed the two-person approval rule — a
+single Admin may approve their own change; previous refresh was
+2026-12-15 after the live verification session).
 
 ---
 
@@ -242,31 +243,53 @@ both persist. The alert thresholds themselves have no persistence (blocked by
 
 ---
 
-### 3. Policy Management (7 stub handlers + repository-layer stubs)
+### 3. Policy Management — SHIPPED (was 7 stub handlers + repository-layer stubs)
+
+All seven policy handlers are implemented with Keylime write-through
+(FR-034/035) and audit entries for every mutation:
 
 | Handler | File | Requirement |
 |---|---|---|
-| `create_policy()` | `src/api/handlers/policies.rs:144` | FR-034 |
-| `update_policy()` | `src/api/handlers/policies.rs:156` | FR-034/039 |
-| `delete_policy()` | `src/api/handlers/policies.rs:164` | Admin only |
-| `list_versions()` | `src/api/handlers/policies.rs:169` | FR-035 -- version history |
-| `diff_versions()` | `src/api/handlers/policies.rs:174` | FR-035 -- version diff |
-| `rollback_policy()` | `src/api/handlers/policies.rs:179` | FR-035 -- rollback |
-| `approve_change()` | `src/api/handlers/policies.rs:242` | FR-039 -- two-person approval |
+| `create_policy()` | `src/api/handlers/policies.rs` | FR-034 — POST/PUT/DELETE on `/v2/allowlists/` and `/v2/mbpolicies/` |
+| `update_policy()` | `src/api/handlers/policies.rs` | FR-034 — stages a change for approval |
+| `delete_policy()` | `src/api/handlers/policies.rs` | Admin only |
+| `list_versions()` | `src/api/handlers/policies.rs` | FR-035 — version history |
+| `diff_versions()` | `src/api/handlers/policies.rs` | FR-035 — version diff |
+| `rollback_policy()` | `src/api/handlers/policies.rs` | FR-035 — rollback with Keylime write-through |
+| `approve_change()` | `src/api/handlers/policies.rs` | FR-034 — single-Admin approval; PendingApproval/Approved states serve as the optional FR-041 gating hook |
 
-Implemented and working: `list_policies`, `get_policy`, `assignment_matrix` (FR-037),
-and `impact_analysis` (FR-038, `policies.rs:186`).
+Implementation notes:
 
-**Blocked by repository-layer stubs** — versioning is not implemented in either backend:
-
-| Repository method | In-memory | SQLite |
-|---|---|---|
-| `list_versions()` | `src/repository/policy.rs:96` | `src/repository/sqlite/policy.rs:177` |
-| `diff()` | `src/repository/policy.rs:100` | `src/repository/sqlite/policy.rs:181` |
-| `rollback()` | `src/repository/policy.rs:104` | `src/repository/sqlite/policy.rs:185` |
-
-Note: these handlers also need to write through to Keylime (`POST/PUT/DELETE` on
-`/v2/allowlists/` and `/v2/mbpolicies/`), not just the local repository, to have real effect.
+- **Single-Admin approval (spec change 2026-12-16)** — FR-039/SR-017/
+  SR-018/SR-027 were removed from the SRS: a user with Admin
+  permissions (SR-003/SR-021) may draft, submit, approve, and apply a
+  policy change alone, including self-approval. The lifecycle
+  collapses to Draft → Applied; `PendingApproval`/`Approved`/
+  `Rejected`/`Expired` remain only as the optional external
+  change-management gating hook (FR-041, ServiceNow CR). There is no
+  approval-window expiry unless FR-041 gating sets one. Every
+  submitted, approved, and applied change is recorded in the
+  hash-chained audit log with the actor identity (FR-042/SR-015),
+  including self-approvals; RBAC is unchanged (writes and approvals
+  stay Admin-only, non-Admin attempts are 403 + audited)
+- Versioning is implemented in **both** repository backends
+  (`src/repository/policy.rs`, `src/repository/sqlite/policy.rs`):
+  every create/update/rollback stores an immutable snapshot
+  (`policy_versions` table in SQLite), `list_versions` returns the
+  history, and `diff` produces a line-based added/removed diff
+- `PolicyChange` carries `staged_content`; SQLite persists it in the
+  `policy_change_content` table
+- The Keylime client gained `create_policy`/`update_policy`/
+  `delete_policy` plus measured-boot variants
+  (`src/keylime/client.rs`), all routed through the circuit breaker
+- The Mockoon verifier mock serves the matching POST/PUT/DELETE
+  routes (`test-data/verifier.json`), and
+  `tests/curl_integration_test.sh` exercises the full lifecycle:
+  create → stage update → approve → versions → diff → rollback →
+  delete
+- Previously implemented and still working: `list_policies`,
+  `get_policy`, `assignment_matrix` (FR-037), and `impact_analysis`
+  (FR-038)
 
 ---
 
@@ -375,8 +398,9 @@ need publishers on the shared `EventBus` (`src/api/events.rs`).
    on all route groups (SR-001/010/011)
 2. ~~**OIDC login flow**~~ — **DONE**: `src/auth/oidc.rs` + the 4 auth handlers,
    `SessionStore` wired for revocation (SR-011), mock-IdP integration tests
-3. **Policy repository versioning** — `list_versions`/`diff`/`rollback` in both repo
-   backends, then the 7 policy handlers with Keylime write-through (FR-034/035/039)
+3. ~~**Policy repository versioning**~~ — **DONE**: `list_versions`/
+   `diff`/`rollback` in both repo backends plus the 7 policy handlers
+   with Keylime write-through (FR-034/035)
 4. **Automatic alert generation (service_down)** — extend the observation loop to
    raise/resolve `service_down` alerts in `AlertRepository` (FR-046/047/049);
    `create()` and notification-driven alerts (FR-098) are done

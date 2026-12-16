@@ -50,7 +50,7 @@ tool is needed.
 |-------|---------|
 | `alerts` | Alert lifecycle and state machine |
 | `policies` | IMA and measured boot policies |
-| `policy_changes` | Two-person approval workflow (SR-018) |
+| `policy_changes` | Policy change approval records (single-Admin approval; optional FR-041 gating) |
 | `audit_entries` | Tamper-evident hash-chained audit log |
 | `attestation_results` | Attestation outcome records |
 | `correlated_incidents` | Cross-agent failure correlation |

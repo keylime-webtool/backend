@@ -48,6 +48,7 @@ mod tests {
             submitted_at: now,
             expires_at: now + Duration::days(7),
             approved_at: None,
+            staged_content: None,
         }
     }
 
@@ -207,7 +208,7 @@ mod tests {
     }
 
     // ──────────────────────────────────────────────
-    // 4. Behavioral equivalence: SR-018 two-person approval
+    // 4. Behavioral equivalence: single-Admin approval
     // ──────────────────────────────────────────────
 
     async fn assert_approval_contract(repos: &Repositories, label: &str) {
@@ -220,20 +221,18 @@ mod tests {
             "[{label}] submit should set status to PendingApproval"
         );
 
-        let self_approve = repos.policy.approve("chg-eq-1", "alice@example.com").await;
-        assert!(
-            self_approve.is_err(),
-            "[{label}] SR-018: drafter must not approve their own change"
-        );
-
         let approved = repos
             .policy
-            .approve("chg-eq-1", "bob@example.com")
+            .approve("chg-eq-1", "alice@example.com")
             .await
             .unwrap();
         assert_eq!(approved.status, ApprovalStatus::Approved, "[{label}]");
-        assert_eq!(approved.approver.as_deref(), Some("bob@example.com"));
-        assert!(approved.approved_at.is_some());
+        assert_eq!(
+            approved.approver.as_deref(),
+            Some("alice@example.com"),
+            "[{label}] the drafter may approve their own change"
+        );
+        assert!(approved.approved_at.is_some(), "[{label}]");
 
         let double_approve = repos
             .policy
