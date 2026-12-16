@@ -169,7 +169,12 @@ pub async fn create_policy(
     Ok(Json(ApiResponse::ok(policy)))
 }
 
-/// PUT /api/policies/:id -- Update a policy (FR-034, triggers two-person rule FR-039).
+/// PUT /api/policies/:id -- Update a policy (FR-034).
+///
+/// Stages the change and returns it in `pending_approval` state. A
+/// single Admin applies it by calling the approve endpoint; without
+/// optional external change-management gating (FR-041) there is no
+/// approval window.
 #[derive(Debug, Deserialize)]
 pub struct UpdatePolicyRequest {
     pub content: String,
@@ -184,6 +189,7 @@ pub async fn update_policy(
     let actor = identity.actor().to_string();
     let current = current_policy(&state, &id).await?;
     let proposed_version = current.version + 1;
+    let submitted_at = Utc::now();
 
     let change = PolicyChange {
         id: Uuid::new_v4().to_string(),
@@ -193,8 +199,10 @@ pub async fn update_policy(
         status: crate::models::policy::ApprovalStatus::Draft,
         previous_version: current.version,
         proposed_version,
-        submitted_at: Utc::now(),
-        expires_at: Utc::now() + chrono::Duration::days(7),
+        submitted_at,
+        // No approval window exists by default; the field is
+        // reserved for optional FR-041 external gating.
+        expires_at: submitted_at,
         approved_at: None,
         staged_content: Some(body.content),
     };
@@ -354,11 +362,14 @@ pub async fn impact_analysis(
     })))
 }
 
-/// POST /api/policies/changes/:id/approve -- Two-person approval (FR-039).
+/// POST /api/policies/changes/:id/approve -- Apply a policy change (Admin only).
 ///
-/// Approval succeeds only when the approver differs from the drafter
-/// (SR-018, enforced by the repository). The staged content is then
-/// written through to Keylime and versioned locally.
+/// Approval is a single-Admin operation (SR-003/SR-021): the drafter
+/// may approve their own change, and the approval is recorded in the
+/// hash-chained audit log (FR-042/SR-015) before the staged content
+/// is written through to Keylime, so a failed apply cannot leave an
+/// unrecorded approval. The PendingApproval status check remains as
+/// the hook for optional external change-management gating (FR-041).
 pub async fn approve_change(
     State(state): State<AppState>,
     Extension(identity): Extension<AuthIdentity>,
@@ -366,6 +377,15 @@ pub async fn approve_change(
 ) -> AppResult<Json<ApiResponse<PolicyChange>>> {
     let actor = identity.actor().to_string();
     let approved = state.policy_repo.approve(&id, &actor).await?;
+
+    record_policy_action(
+        &state,
+        "policy_change_approved",
+        &approved.policy_id,
+        &actor,
+        "APPROVED",
+    )
+    .await;
 
     let content = approved
         .staged_content
@@ -392,10 +412,10 @@ pub async fn approve_change(
     apply_policy_content(&state, &policy_id, kind, &content, &actor).await?;
     record_policy_action(
         &state,
-        "policy_change_approved",
+        "policy_change_applied",
         &policy_id,
         &actor,
-        "APPROVED",
+        "APPLIED",
     )
     .await;
 
@@ -570,6 +590,7 @@ async fn record_policy_action(
 mod tests {
     use super::*;
     use crate::keylime::models::VerifierAgent;
+    use crate::models::policy::ApprovalStatus;
 
     fn make_agent(ima: Option<&str>, mb: Option<&str>) -> VerifierAgent {
         let mut agent: VerifierAgent = serde_json::from_value(serde_json::json!({})).unwrap();
@@ -672,5 +693,150 @@ mod tests {
         assert_eq!(content_checksum("abc"), content_checksum("abc"));
         assert_ne!(content_checksum("abc"), content_checksum("abd"));
         assert_eq!(content_checksum("abc").len(), 64);
+    }
+
+    // ──────────────────────────────────────────────
+    // Single-Admin approval lifecycle (SDD 3.6.3)
+    // ──────────────────────────────────────────────
+
+    fn test_state() -> AppState {
+        let config = crate::config::KeylimeConfig {
+            verifier_url: "http://localhost:3000".into(),
+            registrar_url: "http://localhost:3001".into(),
+            mtls: None,
+            timeout_secs: 1,
+            observation_interval_secs: 30,
+            circuit_breaker: Default::default(),
+        };
+        let client = crate::keylime::client::KeylimeClient::new(config).unwrap();
+        let repos = crate::repository::Repositories::in_memory();
+        AppState::new(
+            client,
+            repos.alert,
+            repos.attestation,
+            repos.policy,
+            repos.audit,
+            std::sync::Arc::new(crate::repository::InMemoryCacheBackend::new()),
+            None,
+            false,
+        )
+    }
+
+    fn admin_identity(subject: &str) -> AuthIdentity {
+        AuthIdentity::authenticated(crate::auth::jwt::Claims {
+            sub: subject.to_string(),
+            role: crate::auth::rbac::Role::Admin,
+            iat: 0,
+            exp: 0,
+            session_id: "policy-test-session".to_string(),
+            tenant_id: None,
+        })
+    }
+
+    fn make_policy(id: &str) -> Policy {
+        let now = Utc::now();
+        Policy {
+            id: id.to_string(),
+            name: id.to_string(),
+            kind: PolicyKind::Ima,
+            version: 1,
+            checksum: "abc123".into(),
+            entry_count: 1,
+            assigned_agents: 0,
+            created_at: now,
+            updated_at: now,
+            updated_by: "seed".into(),
+            content: Some("line-a\n".into()),
+        }
+    }
+
+    async fn audit_entries(state: &AppState) -> Vec<crate::audit::logger::AuditEntry> {
+        state
+            .audit_repo
+            .query(&crate::repository::AuditFilter::default())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn update_policy_stages_change_without_approval_window() {
+        let state = test_state();
+        state
+            .policy_repo
+            .create(&make_policy("pol-1"))
+            .await
+            .unwrap();
+
+        let response = update_policy(
+            State(state.clone()),
+            Extension(admin_identity("admin@corp.example")),
+            Path("pol-1".to_string()),
+            Json(UpdatePolicyRequest {
+                content: "line-a\nline-b\n".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .expect("staged change");
+
+        assert_eq!(response.status, ApprovalStatus::PendingApproval);
+        assert_eq!(
+            response.expires_at, response.submitted_at,
+            "no approval window exists unless FR-041 gating sets one"
+        );
+
+        let entries = audit_entries(&state).await;
+        let submitted = entries
+            .iter()
+            .find(|entry| entry.action == "policy_update_submitted")
+            .expect("submission must be audited (FR-042/SR-015)");
+        assert_eq!(submitted.actor, "admin@corp.example");
+        assert_eq!(submitted.resource, "pol-1");
+    }
+
+    #[tokio::test]
+    async fn drafter_can_self_approve_and_it_is_audited() {
+        let state = test_state();
+        state
+            .policy_repo
+            .create(&make_policy("pol-1"))
+            .await
+            .unwrap();
+
+        let staged = update_policy(
+            State(state.clone()),
+            Extension(admin_identity("admin@corp.example")),
+            Path("pol-1".to_string()),
+            Json(UpdatePolicyRequest {
+                content: "line-a\nline-b\n".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .expect("staged change");
+
+        // The Keylime mock is unreachable in unit tests, so the
+        // write-through after approval fails; the approval itself —
+        // including a self-approval — must still be audited
+        // (FR-042/SR-015).
+        let _ = approve_change(
+            State(state.clone()),
+            Extension(admin_identity("admin@corp.example")),
+            Path(staged.id.clone()),
+        )
+        .await;
+
+        let entries = audit_entries(&state).await;
+        let approved = entries
+            .iter()
+            .find(|entry| entry.action == "policy_change_approved")
+            .expect("self-approval must be audited (FR-042/SR-015)");
+        assert_eq!(approved.actor, "admin@corp.example");
+        assert_eq!(approved.resource, "pol-1");
+        assert_eq!(approved.result, "APPROVED");
     }
 }

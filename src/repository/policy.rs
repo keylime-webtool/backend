@@ -190,7 +190,6 @@ impl PolicyRepository for InMemoryPolicyRepository {
     async fn submit_for_approval(&self, change: &PolicyChange) -> AppResult<PolicyChange> {
         let mut stored = change.clone();
         stored.status = ApprovalStatus::PendingApproval;
-        stored.submitted_at = Utc::now();
         let mut changes = self.changes.write().unwrap();
         changes.push(stored.clone());
         Ok(stored)
@@ -201,19 +200,16 @@ impl PolicyRepository for InMemoryPolicyRepository {
         Ok(changes.iter().find(|c| c.id == change_id).cloned())
     }
 
-    // SR-018: drafter != approver enforcement
+    // Approval is a single-Admin operation (SR-003/SR-021): the
+    // drafter may approve their own change. The PendingApproval
+    // status check remains as the hook for optional external
+    // change-management gating (FR-041).
     async fn approve(&self, change_id: &str, approver: &str) -> AppResult<PolicyChange> {
         let mut changes = self.changes.write().unwrap();
         let change = changes
             .iter_mut()
             .find(|c| c.id == change_id)
             .ok_or_else(|| AppError::NotFound(format!("change {change_id} not found")))?;
-
-        if change.drafter == approver {
-            return Err(AppError::Forbidden(
-                "drafter cannot approve their own change (SR-018)".into(),
-            ));
-        }
 
         if change.status != ApprovalStatus::PendingApproval {
             return Err(AppError::BadRequest(format!(
@@ -370,14 +366,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approve_rejects_when_drafter_equals_approver() {
-        let repo: Arc<dyn PolicyRepository> = Arc::new(InMemoryPolicyRepository::new());
+    async fn approve_allows_drafter_self_approval() {
+        let repo = InMemoryPolicyRepository::new();
         let change = make_test_change("chg-1", "pol-1", "alice@example.com");
 
         repo.submit_for_approval(&change).await.unwrap();
-        let result = repo.approve("chg-1", "alice@example.com").await;
+        let approved = repo.approve("chg-1", "alice@example.com").await.unwrap();
 
-        assert!(result.is_err());
+        assert_eq!(approved.status, ApprovalStatus::Approved);
+        assert_eq!(approved.approver.as_deref(), Some("alice@example.com"));
+        assert!(approved.approved_at.is_some());
     }
 
     #[tokio::test]

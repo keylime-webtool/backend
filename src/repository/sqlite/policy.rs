@@ -316,7 +316,6 @@ impl PolicyRepository for SqlitePolicyRepository {
     }
 
     async fn submit_for_approval(&self, change: &PolicyChange) -> AppResult<PolicyChange> {
-        let now = Utc::now();
         let status = serialize_enum(&ApprovalStatus::PendingApproval);
 
         let mut tx = self.pool.begin().await?;
@@ -333,7 +332,7 @@ impl PolicyRepository for SqlitePolicyRepository {
         .bind(&status)
         .bind(change.previous_version as i32)
         .bind(change.proposed_version as i32)
-        .bind(now.to_rfc3339())
+        .bind(change.submitted_at.to_rfc3339())
         .bind(change.expires_at.to_rfc3339())
         .bind(change.approved_at.map(|t| t.to_rfc3339()))
         .execute(&mut *tx)
@@ -349,7 +348,6 @@ impl PolicyRepository for SqlitePolicyRepository {
 
         let mut stored = change.clone();
         stored.status = ApprovalStatus::PendingApproval;
-        stored.submitted_at = now;
         Ok(stored)
     }
 
@@ -378,12 +376,10 @@ impl PolicyRepository for SqlitePolicyRepository {
 
         let change = row_to_policy_change(&row);
 
-        if change.drafter == approver {
-            return Err(AppError::Forbidden(
-                "drafter cannot approve their own change (SR-018)".into(),
-            ));
-        }
-
+        // Approval is a single-Admin operation (SR-003/SR-021): the
+        // drafter may approve their own change. The status check
+        // remains as the hook for optional external change-management
+        // gating (FR-041).
         if change.status != ApprovalStatus::PendingApproval {
             return Err(AppError::BadRequest(format!(
                 "change is in {:?} status, expected pending_approval",
@@ -550,14 +546,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlite_approve_rejects_self_approval() {
+    async fn sqlite_approve_allows_self_approval() {
         let db = test_db().await;
         let repo: Arc<dyn PolicyRepository> = Arc::new(db.policy_repo());
         let change = make_test_change("chg-1", "pol-1", "alice@example.com");
 
         repo.submit_for_approval(&change).await.unwrap();
-        let result = repo.approve("chg-1", "alice@example.com").await;
-        assert!(result.is_err());
+        let approved = repo.approve("chg-1", "alice@example.com").await.unwrap();
+
+        assert_eq!(approved.status, ApprovalStatus::Approved);
+        assert_eq!(approved.approver.as_deref(), Some("alice@example.com"));
     }
 
     #[tokio::test]

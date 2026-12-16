@@ -840,7 +840,7 @@ run_stub_test "Get incident"          "GET"  "/api/attestations/incidents/${INCI
 run_stub_test "Rollback incident"     "POST" "/api/attestations/incidents/${INCIDENT_ID}/rollback"
 echo ""
 
-# -- Policy management (FR-034/035/039) --
+# -- Policy management (FR-034/035) --
 echo "  Policy Management"
 echo "  -----------------"
 POLICY_NAME="ci-policy"
@@ -849,11 +849,15 @@ run_json_post_test "Create policy" "/api/policies" \
 run_stub_test "Create policy (empty name rejected)" "POST" "/api/policies" \
     '{"name":"","kind":"ima","content":"..."}'
 
+stage_policy_update() {
+    curl -sf -X PUT "${AUTH_HEADER[@]}" -H "Content-Type: application/json" \
+        -d '{"content":"line-a\nline-c\n"}' \
+        "${BACKEND_URL}/api/policies/${POLICY_NAME}"
+}
+
 TOTAL=$((TOTAL + 1))
 printf "  %-55s " "Stage policy update"
-STAGE_RESPONSE=$(curl -sf -X PUT "${AUTH_HEADER[@]}" -H "Content-Type: application/json" \
-    -d '{"content":"line-a\nline-c\n"}' \
-    "${BACKEND_URL}/api/policies/${POLICY_NAME}" 2>&1)
+STAGE_RESPONSE=$(stage_policy_update 2>&1)
 CHANGE_STATUS=$(echo "$STAGE_RESPONSE" | jq -r '.data.status' 2>/dev/null)
 CHANGE_ID=$(echo "$STAGE_RESPONSE" | jq -r '.data.id' 2>/dev/null)
 if [ "$CHANGE_STATUS" = "pending_approval" ] && [ -n "$CHANGE_ID" ]; then
@@ -864,14 +868,9 @@ else
     FAILED=$((FAILED + 1))
 fi
 
-run_stub_test "Self-approval rejected (SR-018)" "POST" \
-    "/api/policies/changes/${CHANGE_ID}/approve" '{}'
-
-APPROVER_TOKEN=$(mint_jwt "ci-approver" "admin" "curl-approver-session")
-APPROVER_HEADER=(-H "Authorization: Bearer ${APPROVER_TOKEN}")
 TOTAL=$((TOTAL + 1))
-printf "  %-55s " "Approve policy change (two-person)"
-APPROVE_RESPONSE=$(curl -sf -X POST "${APPROVER_HEADER[@]}" \
+printf "  %-55s " "Approve own policy change (single Admin)"
+APPROVE_RESPONSE=$(curl -sf -X POST "${AUTH_HEADER[@]}" \
     -H "Content-Type: application/json" -d '{}' \
     "${BACKEND_URL}/api/policies/changes/${CHANGE_ID}/approve" 2>&1)
 if [ "$(echo "$APPROVE_RESPONSE" | jq -r '.data.status' 2>/dev/null)" = "approved" ]; then
@@ -881,6 +880,16 @@ else
     red "FAIL (expected approved, got: ${APPROVE_RESPONSE})"
     FAILED=$((FAILED + 1))
 fi
+
+# Non-Admin approval must still be rejected (SR-003/SR-021).
+STAGE_RESPONSE=$(stage_policy_update 2>&1) || true
+CHANGE_ID=$(echo "$STAGE_RESPONSE" | jq -r '.data.id' 2>/dev/null)
+VIEWER_TOKEN=$(mint_jwt "ci-viewer" "viewer" "curl-viewer-session")
+ADMIN_HEADER=("${AUTH_HEADER[@]}")
+AUTH_HEADER=(-H "Authorization: Bearer ${VIEWER_TOKEN}")
+run_stub_test "Non-Admin approval rejected" "POST" \
+    "/api/policies/changes/${CHANGE_ID}/approve" '{}'
+AUTH_HEADER=("${ADMIN_HEADER[@]}")
 
 run_test "List policy versions" "/api/policies/${POLICY_NAME}/versions" \
     "(.data | length) == 2" "true"
