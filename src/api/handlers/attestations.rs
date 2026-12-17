@@ -48,12 +48,91 @@ fn parse_range(params: &TimeRangeParams) -> (DateTime<Utc>, DateTime<Utc>) {
     (start, now)
 }
 
-fn classify_failure_type(agent_state: AgentState) -> FailureType {
+/// Classify a failed agent state into the FR-025 failure taxonomy.
+///
+/// Mapping against Keylime's own failure semantics (upstream
+/// `keylime/failure.py`): when attestation fails, the verifier persists the
+/// highest-severity failure event on the agent row as `last_event_id`
+/// (format `component.[sub_component].event_id`, with components
+/// `qoute_validation` — Keylime's own spelling — `pcr_validation`,
+/// `measured_boot`, `ima`, `internal`, `tee_attestation`, `default`)
+/// together with its numeric `severity_level` (FR-099).
+///
+/// - Pull-mode `InvalidQuote` (operational_state 9): the TPM quote failed
+///   validation → `QUOTE_INVALID`
+/// - Pull-mode `TenantFailed` (operational_state 10): the runtime policy
+///   evaluation rejected the agent → `POLICY_VIOLATION`
+/// - Push-mode `Timeout` (`attestation_status: TIMEOUT`): the agent stopped
+///   submitting evidence within `maximum_attestation_interval` → `TIMEOUT`
+/// - Push-mode `Fail` (`attestation_status: FAIL`) and pull-mode `Failed`:
+///   the state alone does not name the failing check, so the classification
+///   is refined from the verifier's `last_event_id` when present
+/// - Any other failed state carries no cause information → `UNKNOWN`, the
+///   true fallback
+fn classify_failure_type(agent: &VerifierAgent, agent_state: AgentState) -> FailureType {
     match agent_state {
         AgentState::InvalidQuote => FailureType::QuoteInvalid,
         AgentState::TenantFailed => FailureType::PolicyViolation,
         AgentState::Timeout => FailureType::Timeout,
+        AgentState::Fail | AgentState::Failed => classify_from_last_event(agent),
         _ => FailureType::Unknown,
+    }
+}
+
+/// Refine a coarse failure state with the verifier's persisted
+/// `last_event_id` (FR-099): the event's component segment names the
+/// failing check. Unrecognized or missing events fall back to `UNKNOWN`.
+fn classify_from_last_event(agent: &VerifierAgent) -> FailureType {
+    let Some(event_id) = agent
+        .last_event_id
+        .as_ref()
+        .and_then(|value| value.as_str())
+    else {
+        return FailureType::Unknown;
+    };
+    match event_id.split('.').next().unwrap_or_default() {
+        // Keylime spells the quote-validation component "qoute".
+        "qoute_validation" | "quote_validation" => FailureType::QuoteInvalid,
+        "ima" => FailureType::PolicyViolation,
+        "measured_boot" => FailureType::BootViolation,
+        "pcr_validation" => FailureType::PcrMismatch,
+        _ => FailureType::Unknown,
+    }
+}
+
+/// Build the stored failure reason for a failed agent state.
+///
+/// The coarse state text is enriched with the verifier's persisted
+/// last-failure summary — `severity_level` and `last_event_id` (FR-099) —
+/// taken verbatim from the verifier response when present.
+fn build_failure_reason(agent: &VerifierAgent, agent_state: AgentState) -> String {
+    let mut reason = format!("Agent in {agent_state:?} state");
+    if let Some(context) = verifier_failure_context(agent) {
+        reason.push_str("; verifier reported ");
+        reason.push_str(&context);
+    }
+    reason
+}
+
+/// Render the verifier's last-failure summary (FR-099) as human-readable
+/// context, or `None` when the verifier reported neither field.
+fn verifier_failure_context(agent: &VerifierAgent) -> Option<String> {
+    let severity = agent.severity_level.as_ref().map(|value| match value {
+        serde_json::Value::String(text) => text.clone(),
+        scalar => scalar.to_string(),
+    });
+    let event = agent
+        .last_event_id
+        .as_ref()
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    match (severity, event) {
+        (Some(severity), Some(event)) => Some(format!(
+            "severity_level {severity} for failure event \"{event}\""
+        )),
+        (Some(severity), None) => Some(format!("severity_level {severity}")),
+        (None, Some(event)) => Some(format!("failure event \"{event}\"")),
+        (None, None) => None,
     }
 }
 
@@ -71,12 +150,12 @@ fn build_attestation_result(
         failure_type: if success {
             None
         } else {
-            Some(classify_failure_type(agent_state))
+            Some(classify_failure_type(agent, agent_state))
         },
         failure_reason: if success {
             None
         } else {
-            Some(format!("Agent in {:?} state", agent_state))
+            Some(build_failure_reason(agent, agent_state))
         },
         latency_ms: if agent.is_push_mode() { 45 } else { 42 },
         verifier_id: "default".into(),
@@ -281,39 +360,52 @@ pub async fn list_attestations(
 }
 
 /// GET /api/attestations/failures -- Failure categorization (FR-025).
+///
+/// Categorizes the stored failure records collected by the observation
+/// pipeline (FR-087) within the requested range. Reading the same
+/// `attestation_results` rows that feed `GET /api/attestations` and the
+/// summary KPIs keeps the drill-down source-consistent: historical
+/// failures are returned even when no agent is currently failed, and the
+/// `range` parameter bounds the query. The previous per-agent
+/// current-state synthesis ignored the range, misclassified push-mode
+/// FAIL as `ATTESTATION_TIMEOUT`, and returned `[]` whenever the fleet
+/// had recovered, so it was replaced by the stored records.
 pub async fn get_failures(
     State(state): State<AppState>,
-    Query(_params): Query<TimeRangeParams>,
+    Query(params): Query<TimeRangeParams>,
 ) -> AppResult<Json<ApiResponse<Vec<serde_json::Value>>>> {
-    let agent_ids = state.keylime().list_verifier_agents().await?;
-    let mut failures = Vec::new();
+    // Refresh observations first so freshly-failed agents appear even on
+    // the first request after startup (same pattern as the other
+    // attestation read endpoints). If the verifier is unreachable, the
+    // stored history below is still returned.
+    record_agent_observations(&state).await;
 
-    for id_str in &agent_ids {
-        if let Ok(agent) = state.keylime().get_verifier_agent(id_str).await {
-            let agent_state = if agent.is_push_mode() {
-                AgentState::from_push_agent(&agent)
-            } else {
-                AgentState::from_operational_state(&agent.operational_state)
-                    .unwrap_or(AgentState::Failed)
-            };
-            if agent_state.is_failed() {
-                let failure_type = match agent_state {
-                    AgentState::InvalidQuote => "QUOTE_INVALID",
-                    AgentState::TenantFailed => "POLICY_VIOLATION",
-                    AgentState::Fail => "ATTESTATION_TIMEOUT",
-                    AgentState::Timeout => "ATTESTATION_TIMEOUT",
-                    _ => "UNKNOWN",
-                };
-                failures.push(serde_json::json!({
-                    "agent_id": agent.agent_id,
-                    "failure_type": failure_type,
-                    "severity": "CRITICAL",
-                    "timestamp": chrono::Utc::now(),
-                    "detail": format!("Agent in {:?} state", agent_state),
-                }));
-            }
-        }
-    }
+    // Parse the range AFTER recording so observations stored during this
+    // request carry timestamps within [range_start, range_end].
+    let (range_start, range_end) = parse_range(&params);
+
+    let stored = state
+        .attestation_repo
+        .list_failures(range_start, range_end)
+        .await?;
+
+    let failures = stored
+        .iter()
+        .map(|result| {
+            let failure_type = result.failure_type.unwrap_or(FailureType::Unknown);
+            serde_json::json!({
+                // Canonical UUID string, hyperlink-friendly (FR-082).
+                "agent_id": result.agent_id,
+                "failure_type": failure_type,
+                "severity": failure_type.default_severity(),
+                "timestamp": result.timestamp,
+                "detail": result
+                    .failure_reason
+                    .clone()
+                    .unwrap_or_else(|| "Attestation failed".into()),
+            })
+        })
+        .collect();
 
     Ok(Json(ApiResponse::ok(failures)))
 }
@@ -495,8 +587,13 @@ pub async fn get_state_machine(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::KeylimeConfig;
+    use crate::keylime::client::KeylimeClient;
     use crate::models::attestation::FailureType;
-    use crate::repository::{AttestationRepository, FallbackAttestationRepository};
+    use crate::repository::{
+        AttestationRepository, FallbackAttestationRepository, InMemoryCacheBackend, Repositories,
+    };
+    use std::sync::Arc;
 
     fn default_verifier() -> VerifierAgent {
         serde_json::from_value(serde_json::json!({})).unwrap()
@@ -707,6 +804,189 @@ mod tests {
         assert!(!state.is_timeout());
     }
 
+    fn push_fail_agent_with_context(
+        severity_level: Option<serde_json::Value>,
+        last_event_id: Option<serde_json::Value>,
+    ) -> VerifierAgent {
+        VerifierAgent {
+            agent_id: "b1b2c3d4-0000-1111-2222-333344445555".into(),
+            attestation_status: Some("FAIL".into()),
+            accept_attestations: Some(false),
+            attestation_count: Some(50),
+            consecutive_attestation_failures: Some(3),
+            severity_level,
+            last_event_id,
+            ..default_verifier()
+        }
+    }
+
+    fn pull_failed_agent_with_context(
+        severity_level: Option<serde_json::Value>,
+        last_event_id: Option<serde_json::Value>,
+    ) -> VerifierAgent {
+        VerifierAgent {
+            agent_id: "a1b2c3d4-0000-1111-2222-333344445555".into(),
+            operational_state: serde_json::json!(7),
+            severity_level,
+            last_event_id,
+            ..default_verifier()
+        }
+    }
+
+    #[test]
+    fn classify_pull_states_map_directly() {
+        let agent = default_verifier();
+        assert_eq!(
+            classify_failure_type(&agent, AgentState::InvalidQuote),
+            FailureType::QuoteInvalid
+        );
+        assert_eq!(
+            classify_failure_type(&agent, AgentState::TenantFailed),
+            FailureType::PolicyViolation
+        );
+        assert_eq!(
+            classify_failure_type(&agent, AgentState::Timeout),
+            FailureType::Timeout
+        );
+    }
+
+    #[test]
+    fn classify_fail_with_quote_validation_event_is_quote_invalid() {
+        // Keylime spells the component "qoute".
+        let agent = push_fail_agent_with_context(
+            None,
+            Some(serde_json::json!("qoute_validation.quote_validation")),
+        );
+        assert_eq!(
+            classify_failure_type(&agent, AgentState::Fail),
+            FailureType::QuoteInvalid
+        );
+    }
+
+    #[test]
+    fn classify_fail_with_ima_event_is_policy_violation() {
+        let agent = push_fail_agent_with_context(
+            None,
+            Some(serde_json::json!("ima.measurement_list.hash_mismatch")),
+        );
+        assert_eq!(
+            classify_failure_type(&agent, AgentState::Fail),
+            FailureType::PolicyViolation
+        );
+    }
+
+    #[test]
+    fn classify_fail_with_measured_boot_event_is_boot_violation() {
+        let agent = push_fail_agent_with_context(
+            None,
+            Some(serde_json::json!("measured_boot.boot_aggregate.invalid")),
+        );
+        assert_eq!(
+            classify_failure_type(&agent, AgentState::Fail),
+            FailureType::BootViolation
+        );
+    }
+
+    #[test]
+    fn classify_fail_with_pcr_validation_event_is_pcr_mismatch() {
+        let agent = push_fail_agent_with_context(
+            None,
+            Some(serde_json::json!("pcr_validation.pcr_mismatch")),
+        );
+        assert_eq!(
+            classify_failure_type(&agent, AgentState::Fail),
+            FailureType::PcrMismatch
+        );
+    }
+
+    #[test]
+    fn classify_fail_with_unrecognized_component_falls_back_to_unknown() {
+        let agent = push_fail_agent_with_context(
+            None,
+            Some(serde_json::json!("tee_attestation.attestation_report")),
+        );
+        assert_eq!(
+            classify_failure_type(&agent, AgentState::Fail),
+            FailureType::Unknown
+        );
+    }
+
+    #[test]
+    fn classify_fail_without_event_falls_back_to_unknown() {
+        let agent = push_fail_agent_with_context(None, None);
+        assert_eq!(
+            classify_failure_type(&agent, AgentState::Fail),
+            FailureType::Unknown
+        );
+    }
+
+    #[test]
+    fn classify_pull_failed_refines_from_last_event() {
+        let agent = pull_failed_agent_with_context(
+            Some(serde_json::json!(5)),
+            Some(serde_json::json!("qoute_validation.quote_validation")),
+        );
+        assert_eq!(
+            classify_failure_type(&agent, AgentState::Failed),
+            FailureType::QuoteInvalid
+        );
+    }
+
+    #[test]
+    fn failure_reason_includes_severity_and_event_when_reported() {
+        let agent = push_fail_agent_with_context(
+            Some(serde_json::json!(5)),
+            Some(serde_json::json!("qoute_validation.quote_validation")),
+        );
+        let reason = build_failure_reason(&agent, AgentState::Fail);
+        assert!(reason.contains("Agent in Fail state"));
+        assert!(reason.contains("severity_level 5"));
+        assert!(reason.contains("qoute_validation.quote_validation"));
+    }
+
+    #[test]
+    fn failure_reason_without_context_falls_back_to_state_text() {
+        let agent = push_fail_agent_with_context(None, None);
+        assert_eq!(
+            build_failure_reason(&agent, AgentState::Fail),
+            "Agent in Fail state"
+        );
+    }
+
+    #[test]
+    fn failure_reason_with_event_only_omits_severity() {
+        let agent =
+            push_fail_agent_with_context(None, Some(serde_json::json!("ima.ima_measurement")));
+        let reason = build_failure_reason(&agent, AgentState::Fail);
+        assert!(reason.contains("failure event \"ima.ima_measurement\""));
+        assert!(!reason.contains("severity_level"));
+    }
+
+    #[test]
+    fn failure_reason_with_severity_only_omits_event() {
+        let agent = push_fail_agent_with_context(Some(serde_json::json!(2)), None);
+        let reason = build_failure_reason(&agent, AgentState::Fail);
+        assert!(reason.contains("severity_level 2"));
+        assert!(!reason.contains("failure event"));
+    }
+
+    #[test]
+    fn fail_agent_with_quote_event_stores_refined_type_and_reason() {
+        let agent = push_fail_agent_with_context(
+            Some(serde_json::json!(5)),
+            Some(serde_json::json!("qoute_validation.quote_validation")),
+        );
+        let state = AgentState::from_push_agent(&agent);
+        assert_eq!(state, AgentState::Fail);
+
+        let result = build_attestation_result(&agent, state).unwrap();
+        assert!(!result.success);
+        assert_eq!(result.failure_type, Some(FailureType::QuoteInvalid));
+        let reason = result.failure_reason.unwrap();
+        assert!(reason.contains("severity_level 5"));
+        assert!(reason.contains("qoute_validation.quote_validation"));
+    }
+
     #[tokio::test]
     async fn three_way_split_counts_pass_fail_timeout_separately() {
         let repo = FallbackAttestationRepository::new();
@@ -837,5 +1117,203 @@ mod tests {
         assert_eq!(timeline_successful, successful);
         assert_eq!(timeline_failed, failed);
         assert_eq!(timeline_timed_out, timed_out);
+    }
+
+    // ──────────────────────────────────────────────
+    // GET /api/attestations/failures (FR-025)
+    // ──────────────────────────────────────────────
+
+    fn test_app_state() -> AppState {
+        let config = KeylimeConfig {
+            // Nothing listens here: record_agent_observations fails fast
+            // and the handler still serves the stored history.
+            verifier_url: "http://127.0.0.1:1".into(),
+            registrar_url: "http://127.0.0.1:1".into(),
+            mtls: None,
+            timeout_secs: 1,
+            observation_interval_secs: 30,
+            circuit_breaker: Default::default(),
+        };
+        let client = KeylimeClient::new(config).unwrap();
+        let repos = Repositories::in_memory();
+        AppState::new(
+            client,
+            repos.alert,
+            repos.attestation,
+            repos.policy,
+            repos.audit,
+            Arc::new(InMemoryCacheBackend::new()),
+            None,
+            false,
+        )
+    }
+
+    fn stored_failure(
+        agent_id: Uuid,
+        timestamp: chrono::DateTime<Utc>,
+        failure_type: FailureType,
+    ) -> AttestationResult {
+        AttestationResult {
+            id: Uuid::new_v4(),
+            agent_id,
+            timestamp,
+            success: false,
+            failure_type: Some(failure_type),
+            failure_reason: Some(format!("Agent in {failure_type:?} state")),
+            latency_ms: 45,
+            verifier_id: "default".into(),
+        }
+    }
+
+    fn range_params(range: &str) -> TimeRangeParams {
+        TimeRangeParams {
+            range: Some(range.into()),
+            start: None,
+            end: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn get_failures_reads_stored_records_within_range() {
+        let state = test_app_state();
+        let agent_id = Uuid::parse_str("b1b2c3d4-0000-1111-2222-333344445555").unwrap();
+        state
+            .attestation_repo
+            .store_result(&stored_failure(
+                agent_id,
+                Utc::now(),
+                FailureType::QuoteInvalid,
+            ))
+            .await
+            .unwrap();
+        state
+            .attestation_repo
+            .store_result(&stored_failure(
+                agent_id,
+                Utc::now() - Duration::days(40),
+                FailureType::Timeout,
+            ))
+            .await
+            .unwrap();
+
+        let Json(response) = get_failures(State(state), Query(range_params("1h")))
+            .await
+            .unwrap();
+        let failures = response.data.expect("response carries data");
+
+        assert_eq!(
+            failures.len(),
+            1,
+            "only the in-range record must be returned, got {failures:?}"
+        );
+        assert_eq!(failures[0]["agent_id"], agent_id.to_string());
+        assert_eq!(failures[0]["failure_type"], "QUOTE_INVALID");
+        assert_eq!(failures[0]["severity"], "CRITICAL");
+        assert!(failures[0]["timestamp"].is_string());
+        assert!(failures[0]["detail"].as_str().unwrap().contains("Agent in"));
+    }
+
+    #[tokio::test]
+    async fn get_failures_returns_history_when_no_agent_is_currently_failed() {
+        // The verifier is unreachable in test_app_state, so no agent is
+        // currently failed — yet the stored historical failures must be
+        // returned instead of the empty list the old current-state
+        // synthesis produced.
+        let state = test_app_state();
+        let agent_id = Uuid::parse_str("d432fbb3-d2f1-4a97-9ef7-75bd81c00000").unwrap();
+        state
+            .attestation_repo
+            .store_result(&stored_failure(
+                agent_id,
+                Utc::now(),
+                FailureType::PolicyViolation,
+            ))
+            .await
+            .unwrap();
+
+        let Json(response) = get_failures(State(state), Query(range_params("24h")))
+            .await
+            .unwrap();
+        let failures = response.data.expect("response carries data");
+
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["agent_id"], agent_id.to_string());
+        assert_eq!(failures[0]["failure_type"], "POLICY_VIOLATION");
+    }
+
+    #[tokio::test]
+    async fn get_failures_preserves_timeout_vs_failed_contract() {
+        let state = test_app_state();
+        let timeout_agent = Uuid::parse_str("d432fbb3-d2f1-4a97-9ef7-75bd81c00000").unwrap();
+        let failed_agent = Uuid::parse_str("b1b2c3d4-0000-1111-2222-333344445555").unwrap();
+        state
+            .attestation_repo
+            .store_result(&stored_failure(
+                timeout_agent,
+                Utc::now(),
+                FailureType::Timeout,
+            ))
+            .await
+            .unwrap();
+        state
+            .attestation_repo
+            .store_result(&stored_failure(
+                failed_agent,
+                Utc::now(),
+                FailureType::Unknown,
+            ))
+            .await
+            .unwrap();
+
+        let Json(response) = get_failures(State(state), Query(range_params("1h")))
+            .await
+            .unwrap();
+        let failures = response.data.expect("response carries data");
+
+        assert_eq!(failures.len(), 2);
+        for entry in &failures {
+            // The frontend splits failed vs timed_out on failure_type.
+            for key in [
+                "agent_id",
+                "failure_type",
+                "severity",
+                "timestamp",
+                "detail",
+            ] {
+                assert!(entry.get(key).is_some(), "entry must carry {key}: {entry}");
+            }
+        }
+        let types: Vec<&serde_json::Value> = failures.iter().map(|f| &f["failure_type"]).collect();
+        assert!(types.contains(&&serde_json::json!("TIMEOUT")));
+        assert!(types.contains(&&serde_json::json!("UNKNOWN")));
+    }
+
+    #[tokio::test]
+    async fn get_failures_excludes_records_outside_default_range() {
+        let state = test_app_state();
+        let agent_id = Uuid::parse_str("b1b2c3d4-0000-1111-2222-333344445555").unwrap();
+        // 40 days old: outside the 30d default range.
+        state
+            .attestation_repo
+            .store_result(&stored_failure(
+                agent_id,
+                Utc::now() - Duration::days(40),
+                FailureType::QuoteInvalid,
+            ))
+            .await
+            .unwrap();
+
+        let Json(response) = get_failures(
+            State(state),
+            Query(TimeRangeParams {
+                range: None,
+                start: None,
+                end: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let failures = response.data.expect("response carries data");
+        assert!(failures.is_empty(), "out-of-range record must be excluded");
     }
 }

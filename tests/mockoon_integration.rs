@@ -1137,3 +1137,78 @@ async fn test_mockoon_performance_verifiers_circuit_breaker_open() {
     assert_eq!(data["agent_count"], 0);
     assert_eq!(data["circuit_breaker"], "open");
 }
+
+// ---------------------------------------------------------------------------
+// Attestation failure categorization tests (FR-025, FR-099)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_mockoon_attestation_failures_categorizes_stored_records() {
+    if std::env::var("MOCKOON_VERIFIER").is_err() {
+        eprintln!("Skipping: MOCKOON_VERIFIER not set");
+        return;
+    }
+
+    let app = build_test_app(VERIFIER_BASE);
+    let req = Request::builder()
+        .uri("/api/attestations/failures?range=1h")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(body["success"].as_bool().unwrap());
+
+    let failures = body["data"].as_array().expect("data must be a list");
+    assert!(!failures.is_empty(), "mock fleet has failing agents");
+
+    for entry in failures {
+        for key in [
+            "agent_id",
+            "failure_type",
+            "severity",
+            "timestamp",
+            "detail",
+        ] {
+            assert!(entry.get(key).is_some(), "entry must carry {key}: {entry}");
+        }
+    }
+
+    let find = |id: &str| {
+        failures
+            .iter()
+            .find(|f| f["agent_id"] == id)
+            .unwrap_or_else(|| panic!("no failure entry for {id}: {failures:?}"))
+    };
+
+    // Push-mode FAIL agent with FR-099 context: refined to QUOTE_INVALID
+    // (Keylime's "qoute_validation" component), severity CRITICAL, and the
+    // detail carries the severity/event the verifier reported.
+    let push_failed = find("b2c3d4e5-a1b0-8765-4321-fedcba987654");
+    assert_eq!(push_failed["failure_type"], "QUOTE_INVALID");
+    assert_eq!(push_failed["severity"], "CRITICAL");
+    let detail = push_failed["detail"].as_str().unwrap();
+    assert!(detail.contains("severity_level 5"), "detail: {detail}");
+    assert!(
+        detail.contains("qoute_validation.quote_validation"),
+        "detail: {detail}"
+    );
+
+    // Push-mode TIMEOUT agent (stale last_successful_attestation) stays
+    // TIMEOUT so the frontend failed-vs-timed_out split keeps working.
+    let timed_out = find("d1e2f3a4-b5c6-7890-1234-567890abcdef");
+    assert_eq!(timed_out["failure_type"], "TIMEOUT");
+    assert_eq!(timed_out["severity"], "MEDIUM");
+
+    // Pull-mode FAILED agent without last_event_id falls back to UNKNOWN,
+    // never ATTESTATION_TIMEOUT.
+    let pull_failed = find("a1b2c3d4-0000-1111-2222-333344445555");
+    assert_eq!(pull_failed["failure_type"], "UNKNOWN");
+    assert_eq!(pull_failed["severity"], "HIGH");
+}
