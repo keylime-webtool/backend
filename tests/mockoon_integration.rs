@@ -18,7 +18,7 @@ use tower::ServiceExt;
 
 use keylime_webtool_backend::api::routes::build_router;
 use keylime_webtool_backend::config::{CircuitBreakerConfig, KeylimeConfig};
-use keylime_webtool_backend::keylime::client::KeylimeClient;
+use keylime_webtool_backend::keylime::client::{KeylimeClient, RegistrarDeleteOutcome};
 use keylime_webtool_backend::keylime::models::{
     RegistrarAgent, RuntimePolicy, VerifierAgent, VerifierResponse,
 };
@@ -349,6 +349,38 @@ async fn test_mockoon_registrar_list_agents() {
         "registrar uuids should be flat strings, got: {:?}",
         uuids[0]
     );
+}
+
+#[tokio::test]
+async fn test_mockoon_registrar_delete_agent_registration() {
+    if std::env::var("MOCKOON_REGISTRAR").is_err() {
+        eprintln!("Skipping: MOCKOON_REGISTRAR not set");
+        return;
+    }
+
+    let config = KeylimeConfig {
+        verifier_url: VERIFIER_BASE.to_string(),
+        registrar_url: REGISTRAR_BASE.to_string(),
+        mtls: None,
+        timeout_secs: 5,
+        observation_interval_secs: 30,
+        circuit_breaker: CircuitBreakerConfig::default(),
+    };
+    let client = KeylimeClient::new(config).unwrap();
+
+    // The generic DELETE route answers 200 for registered agents.
+    let outcome = client
+        .delete_registrar_agent("f7e6d5c4-b3a2-9180-7654-321098765432")
+        .await
+        .unwrap();
+    assert_eq!(outcome, RegistrarDeleteOutcome::Removed);
+
+    // The failed agent's DELETE route answers 404 — idempotent success.
+    let outcome = client
+        .delete_registrar_agent("a1b2c3d4-0000-1111-2222-333344445555")
+        .await
+        .unwrap();
+    assert_eq!(outcome, RegistrarDeleteOutcome::NoRegistration);
 }
 
 #[tokio::test]

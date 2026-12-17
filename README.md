@@ -190,6 +190,28 @@ curl -s http://localhost:8080/metrics | head
 #   -d '{"agent_ids":["d432fbb3-d2f1-4a97-9ef7-75bd81c00000"],"action":"reactivate"}' \
 #   http://localhost:8080/api/agents/bulk | jq
 
+# Agent deletion is Admin-only (FR-019). Bodyless = Verifier-only,
+# matching upstream `keylime_tenant -c delete`:
+# curl -X POST -H "Authorization: Bearer $TOKEN" \
+#   http://localhost:8080/api/agents/d432fbb3-d2f1-4a97-9ef7-75bd81c00000/actions/delete | jq
+# Chained delete (FR-109): `remove_registration: true` also removes the
+# Registrar registration after the Verifier deletion. Not transactional —
+# a Registrar failure leaves the Verifier deletion in place and returns
+# `registration: "failed"` plus a warning with a retry affordance.
+# curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+#   -d '{"remove_registration":true}' \
+#   http://localhost:8080/api/agents/d432fbb3-d2f1-4a97-9ef7-75bd81c00000/actions/delete | jq
+# Bulk delete with registration removal (FR-109; the flag applies to the
+# whole selection, per-agent Registrar failures are summarized):
+# curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+#   -d '{"agent_ids":["d432fbb3-d2f1-4a97-9ef7-75bd81c00000"],"action":"delete","remove_registration":true}' \
+#   http://localhost:8080/api/agents/bulk | jq
+# Standalone retry for a failed Registrar registration removal (FR-109):
+# re-issues ONLY the Registrar deletion (Admin-only, Registrar 404 is an
+# idempotent success):
+# curl -X POST -H "Authorization: Bearer $TOKEN" \
+#   http://localhost:8080/api/agents/d432fbb3-d2f1-4a97-9ef7-75bd81c00000/actions/delete-registration | jq
+
 # Alerts (list/read is available to everyone incl. anonymous viewers;
 # lifecycle actions are Operator+ and need the bearer token)
 curl http://localhost:8080/api/alerts | jq
