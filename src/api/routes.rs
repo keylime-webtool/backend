@@ -131,6 +131,16 @@ fn agent_routes(state: AppState) -> Router<AppState> {
             post(handlers::agents::delete_agent)
                 .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         )
+        // FR-109 retry affordance: re-issues ONLY the Registrar
+        // registration deletion (the agent is already gone from the
+        // Verifier, so the normal delete endpoint cannot retry it).
+        // Static route, shadows /actions/{action}; Admin-only, same
+        // gating as Delete (SR-003).
+        .route(
+            "/{id}/actions/delete-registration",
+            post(handlers::agents::delete_registration)
+                .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
+        )
         .route(
             "/{id}/actions/{action}",
             post(handlers::agents::agent_action)

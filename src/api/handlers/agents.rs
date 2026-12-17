@@ -1,7 +1,7 @@
 use axum::extract::{Path, Query, State};
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::handlers::certificates::build_agent_cert_summaries;
@@ -10,6 +10,7 @@ use crate::audit::logger::{AuditEntryParams, AuditSeverity};
 use crate::auth::rbac::Permission;
 use crate::auth::service::AuthIdentity;
 use crate::error::{AppError, AppResult};
+use crate::keylime::client::RegistrarDeleteOutcome;
 use crate::models::agent::{AgentState, AgentSummary, AttestationMode};
 use crate::models::certificate::Certificate;
 use crate::state::AppState;
@@ -346,6 +347,61 @@ pub async fn agent_action(
     }
 }
 
+/// Request body for `POST /api/agents/:id/actions/delete` (FR-109).
+///
+/// Entirely optional so bodyless callers keep the historical
+/// Verifier-only behavior (upstream `keylime_tenant -c delete`).
+#[derive(Debug, Default, Deserialize)]
+pub struct DeleteAgentRequest {
+    /// Also remove the agent's registration from the Registrar.
+    /// Defaults to false.
+    #[serde(default)]
+    pub remove_registration: bool,
+}
+
+/// Outcome of the optional Registrar registration removal (FR-109).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationRemoval {
+    /// `remove_registration` was false — the Registrar was not touched.
+    NotRequested,
+    /// The Registrar removed the registration.
+    Removed,
+    /// The Registrar reported no registration (HTTP 404) — idempotent
+    /// success, reported without a warning.
+    NoRegistration,
+    /// The Registrar failed to remove the registration; the response
+    /// carries a warning with a retry affordance.
+    Failed,
+}
+
+/// Warning payload for a Registrar registration removal that failed
+/// after the Verifier deletion already succeeded (FR-109). The
+/// operation is not transactional: the warning tells the caller the
+/// agent is gone from the Verifier but still registered with the
+/// Registrar, and how to retry just that step.
+#[derive(Debug, Serialize)]
+pub struct DeleteWarning {
+    pub agent_id: String,
+    pub message: String,
+}
+
+/// Response data for `POST /api/agents/:id/actions/delete` (FR-109).
+#[derive(Debug, Serialize)]
+pub struct DeleteAgentResponse {
+    pub verifier_deleted: bool,
+    pub registration: RegistrationRemoval,
+    pub warning: Option<DeleteWarning>,
+}
+
+/// Response data for `POST /api/agents/:id/actions/delete-registration`
+/// (FR-109 retry affordance).
+#[derive(Debug, Serialize)]
+pub struct DeleteRegistrationResponse {
+    pub registration: RegistrationRemoval,
+    pub warning: Option<DeleteWarning>,
+}
+
 /// POST /api/agents/:id/actions/delete -- Delete an agent (Admin only, FR-019).
 ///
 /// Removes the agent from the Keylime Verifier and records the delete
@@ -353,16 +409,126 @@ pub async fn agent_action(
 /// misreport it as an external removal (FR-101). The action lands in
 /// the tamper-evident audit log with the authenticated actor
 /// (FR-042/SR-015).
+///
+/// With `remove_registration: true` (FR-109) the deletion is chained:
+/// Verifier first, then the Registrar registration. The chain is NOT
+/// transactional — a Registrar failure must not undo the Verifier
+/// deletion, so it degrades to a `failed` registration status plus a
+/// warning pointing at the dedicated retry endpoint.
 pub async fn delete_agent(
     State(state): State<AppState>,
     Extension(identity): Extension<AuthIdentity>,
     Path(id): Path<Uuid>,
-) -> AppResult<Json<ApiResponse<()>>> {
+    body: Option<Json<DeleteAgentRequest>>,
+) -> AppResult<Json<ApiResponse<DeleteAgentResponse>>> {
     let id_str = id.to_string();
+    let remove_registration = body.is_some_and(|Json(request)| request.remove_registration);
+
+    // FR-109 step 1: Verifier deletion first (ordering is mandatory).
+    // A failure here aborts before the Registrar is ever touched.
     state.keylime().delete_agent(&id_str).await?;
     state.recently_deleted_agents().record(&id_str);
     record_agent_action(&state, &id_str, identity.actor(), "DELETED").await;
-    Ok(Json(ApiResponse::ok(())))
+
+    // FR-109 step 2: optional Registrar registration removal.
+    let (registration, warning) = if remove_registration {
+        remove_agent_registration(&state, &id_str, identity.actor()).await
+    } else {
+        (RegistrationRemoval::NotRequested, None)
+    };
+
+    Ok(Json(ApiResponse::ok(DeleteAgentResponse {
+        verifier_deleted: true,
+        registration,
+        warning,
+    })))
+}
+
+/// POST /api/agents/:id/actions/delete-registration -- standalone retry
+/// affordance for FR-109.
+///
+/// Re-issues ONLY the Registrar registration deletion. It exists because
+/// a chained delete whose Registrar step failed cannot be retried through
+/// the normal delete endpoint: the agent is already gone from the
+/// Verifier, so the Verifier deletion would fail (SDD §3.5.6 anticipated
+/// the Registrar delete as a standalone action). Registrar 404 is an
+/// idempotent success here too.
+pub async fn delete_registration(
+    State(state): State<AppState>,
+    Extension(identity): Extension<AuthIdentity>,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<ApiResponse<DeleteRegistrationResponse>>> {
+    let id_str = id.to_string();
+    let (registration, warning) =
+        remove_agent_registration(&state, &id_str, identity.actor()).await;
+
+    Ok(Json(ApiResponse::ok(DeleteRegistrationResponse {
+        registration,
+        warning,
+    })))
+}
+
+/// Remove an agent's Registrar registration and record the FR-042
+/// audit entry (FR-109). Shared by the chained delete and the
+/// standalone retry: the Verifier deletion has already happened (or is
+/// not this call's concern), so a Registrar failure degrades to a
+/// warning instead of failing the user-facing operation.
+async fn remove_agent_registration(
+    state: &AppState,
+    id_str: &str,
+    actor: &str,
+) -> (RegistrationRemoval, Option<DeleteWarning>) {
+    match state.keylime().delete_registrar_agent(id_str).await {
+        Ok(RegistrarDeleteOutcome::Removed) => {
+            record_agent_action_severity(
+                state,
+                id_str,
+                actor,
+                "REGISTRAR_REGISTRATION_DELETED",
+                AuditSeverity::Info,
+            )
+            .await;
+            (RegistrationRemoval::Removed, None)
+        }
+        Ok(RegistrarDeleteOutcome::NoRegistration) => {
+            record_agent_action_severity(
+                state,
+                id_str,
+                actor,
+                "REGISTRAR_REGISTRATION_ABSENT",
+                AuditSeverity::Info,
+            )
+            .await;
+            (RegistrationRemoval::NoRegistration, None)
+        }
+        Err(error) => {
+            record_agent_action_severity(
+                state,
+                id_str,
+                actor,
+                "REGISTRAR_REGISTRATION_DELETE_FAILED",
+                AuditSeverity::Warning,
+            )
+            .await;
+            (
+                RegistrationRemoval::Failed,
+                Some(registrar_failure_warning(id_str, &error)),
+            )
+        }
+    }
+}
+
+/// Build the retry affordance carried in the response when a Registrar
+/// registration removal fails.
+fn registrar_failure_warning(id_str: &str, error: &AppError) -> DeleteWarning {
+    DeleteWarning {
+        agent_id: id_str.to_string(),
+        message: format!(
+            "The Keylime Registrar could not remove the registration for \
+             agent {id_str}: {error}. The agent remains registered with the \
+             Registrar; retry via POST /api/agents/{id_str}/actions/delete-registration."
+        ),
+    }
 }
 
 /// POST /api/agents/bulk -- Bulk operations on selected agents (FR-016).
@@ -370,6 +536,19 @@ pub async fn delete_agent(
 pub struct BulkActionRequest {
     pub agent_ids: Vec<Uuid>,
     pub action: String,
+    /// FR-109: also remove the Registrar registration of every deleted
+    /// agent. Applies to the entire selection; defaults to false so
+    /// flagless callers keep Verifier-only semantics.
+    #[serde(default)]
+    pub remove_registration: bool,
+}
+
+/// Per-agent Registrar registration deletion failure detail (FR-016
+/// partial-failure pattern).
+#[derive(Debug, Serialize)]
+pub struct RegistrationDeletionFailure {
+    pub agent_id: String,
+    pub reason: String,
 }
 
 pub async fn bulk_action(
@@ -390,6 +569,9 @@ pub async fn bulk_action(
 
     let mut succeeded = 0u64;
     let mut failed = 0u64;
+    let mut registration_attempted_ids: Vec<String> = Vec::new();
+    let mut registration_succeeded = 0u64;
+    let mut registration_failures: Vec<RegistrationDeletionFailure> = Vec::new();
 
     for id in &body.agent_ids {
         let id_str = id.to_string();
@@ -401,6 +583,21 @@ pub async fn bulk_action(
                     // See delete_agent: suppress FR-101 detection for
                     // dashboard-initiated deletes.
                     state.recently_deleted_agents().record(&id_str);
+                    // FR-109: chain the Registrar registration removal.
+                    // Per-agent failures must not abort the loop and are
+                    // summarized per the FR-016 pattern below.
+                    if body.remove_registration {
+                        registration_attempted_ids.push(id_str.clone());
+                        match state.keylime().delete_registrar_agent(&id_str).await {
+                            // Both Removed and NoRegistration count as
+                            // success: a Registrar 404 is idempotent.
+                            Ok(_) => registration_succeeded += 1,
+                            Err(error) => registration_failures.push(RegistrationDeletionFailure {
+                                agent_id: id_str.clone(),
+                                reason: error.to_string(),
+                            }),
+                        }
+                    }
                 }
                 result
             }
@@ -432,11 +629,45 @@ pub async fn bulk_action(
     );
     record_agent_action(&state, &resource, identity.actor(), &result).await;
 
+    // FR-109/FR-042: one registrar-scoped audit entry summarizing the
+    // registration deletions (two entries total per bulk delete with the
+    // flag set, mirroring the single-delete rule). Warning severity when
+    // any Registrar deletion failed.
+    if body.action == "delete" && body.remove_registration && !registration_attempted_ids.is_empty()
+    {
+        let registrar_resource = registration_attempted_ids.join(",");
+        let registrar_result = format!(
+            "BULK REGISTRAR DELETE ({}/{})",
+            registration_succeeded,
+            registration_attempted_ids.len()
+        );
+        let severity = if registration_failures.is_empty() {
+            AuditSeverity::Info
+        } else {
+            AuditSeverity::Warning
+        };
+        record_agent_action_severity(
+            &state,
+            &registrar_resource,
+            identity.actor(),
+            &registrar_result,
+            severity,
+        )
+        .await;
+    }
+
+    let registration_requested = body.action == "delete" && body.remove_registration;
     Ok(Json(ApiResponse::ok(serde_json::json!({
         "action": body.action,
         "total": body.agent_ids.len(),
         "succeeded": succeeded,
         "failed": failed,
+        "registration": {
+            "requested": registration_requested,
+            "succeeded": registration_succeeded,
+            "failed": registration_failures.len(),
+            "failures": registration_failures,
+        }
     }))))
 }
 
@@ -444,8 +675,21 @@ pub async fn bulk_action(
 ///
 /// Audit failures are logged but never fail the user-facing operation.
 async fn record_agent_action(state: &AppState, resource: &str, actor: &str, result: &str) {
-    let params =
-        AuditEntryParams::actor(actor, AuditSeverity::Info, "agent_action", resource, result);
+    record_agent_action_severity(state, resource, actor, result, AuditSeverity::Info).await;
+}
+
+/// Record an agent lifecycle action with an explicit severity
+/// (FR-042). Registrar-scoped failures are recorded with
+/// [`AuditSeverity::Warning`]; as everywhere, audit failures are logged
+/// but never propagated to the caller.
+async fn record_agent_action_severity(
+    state: &AppState,
+    resource: &str,
+    actor: &str,
+    result: &str,
+    severity: AuditSeverity,
+) {
+    let params = AuditEntryParams::actor(actor, severity, "agent_action", resource, result);
     if let Err(e) = state.audit.record(params).await {
         tracing::warn!("failed to record audit entry for {resource}: {e}");
     }
@@ -964,9 +1208,18 @@ mod tests {
     }
 
     fn test_state(verifier_addr: std::net::SocketAddr) -> AppState {
+        // The registrar stays unreachable in these tests; only handlers
+        // that ask for registration removal ever contact it.
+        test_state_with_registrar(verifier_addr, "127.0.0.1:3001".parse().unwrap())
+    }
+
+    fn test_state_with_registrar(
+        verifier_addr: std::net::SocketAddr,
+        registrar_addr: std::net::SocketAddr,
+    ) -> AppState {
         let config = crate::config::KeylimeConfig {
             verifier_url: format!("http://{verifier_addr}"),
-            registrar_url: "http://localhost:3001".into(),
+            registrar_url: format!("http://{registrar_addr}"),
             mtls: None,
             timeout_secs: 5,
             observation_interval_secs: 30,
@@ -988,12 +1241,80 @@ mod tests {
 
     /// Spawn an in-process Verifier answering agent mutations with 200.
     async fn spawn_agent_verifier() -> std::net::SocketAddr {
+        spawn_agent_verifier_with_counter().await.0
+    }
+
+    /// Spawn an in-process Verifier answering agent mutations with 200
+    /// and count the DELETE requests it serves.
+    async fn spawn_agent_verifier_with_counter() -> (std::net::SocketAddr, VerifierDeleteCounter) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let answer = || async { axum::http::StatusCode::OK };
+        let counter = VerifierDeleteCounter::default();
+        let observed = counter.clone();
         let app = axum::Router::new().route(
             "/v2/agents/{name}",
-            axum::routing::put(answer).delete(answer),
+            axum::routing::put(|| async { axum::http::StatusCode::OK }).delete(move || {
+                let counter = observed.clone();
+                async move {
+                    counter.record_delete();
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (addr, counter)
+    }
+
+    /// Handle to the DELETE counter of a spawned Verifier mock.
+    #[derive(Clone, Default)]
+    struct VerifierDeleteCounter {
+        deletes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl VerifierDeleteCounter {
+        fn record_delete(&self) {
+            self.deletes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn delete_count(&self) -> usize {
+            self.deletes.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Spawn an in-process Registrar answering registration deletions
+    /// with the given status (FR-109).
+    async fn spawn_registrar(status: reqwest::StatusCode) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/v2/agents/{agent_id}",
+            axum::routing::delete(move || async move { status }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        addr
+    }
+
+    /// Spawn an in-process Registrar that fails registration deletion
+    /// for the given agent IDs and succeeds for everyone else.
+    async fn spawn_registrar_failing(agent_ids: Vec<String>) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let failing: std::collections::HashSet<String> = agent_ids.into_iter().collect();
+        let app = axum::Router::new().route(
+            "/v2/agents/{agent_id}",
+            axum::routing::delete(
+                move |axum::extract::Path(agent_id): axum::extract::Path<String>| {
+                    let failing = failing.clone();
+                    async move {
+                        if failing.contains(&agent_id) {
+                            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+                        } else {
+                            reqwest::StatusCode::OK
+                        }
+                    }
+                },
+            ),
         );
         tokio::spawn(async move { axum::serve(listener, app).await });
         addr
@@ -1010,12 +1331,21 @@ mod tests {
             .collect()
     }
 
+    async fn audit_entries(state: &AppState) -> Vec<crate::audit::logger::AuditEntry> {
+        state
+            .audit_repo
+            .query(&crate::repository::AuditFilter::default())
+            .await
+            .unwrap()
+    }
+
     fn bulk_delete_request() -> BulkActionRequest {
         BulkActionRequest {
             agent_ids: vec![
                 Uuid::parse_str("a1b2c3d4-0000-1111-2222-333344445555").expect("valid uuid")
             ],
             action: "delete".to_string(),
+            remove_registration: false,
         }
     }
 
@@ -1082,13 +1412,21 @@ mod tests {
         let state = test_state(addr);
         let agent_id = Uuid::parse_str("a1b2c3d4-0000-1111-2222-333344445555").unwrap();
 
-        let _ = delete_agent(
+        let response = delete_agent(
             State(state.clone()),
             Extension(identity_with_role(crate::auth::rbac::Role::Admin)),
             Path(agent_id),
+            None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .0
+        .data
+        .expect("delete response");
+
+        assert!(response.verifier_deleted);
+        assert_eq!(response.registration, RegistrationRemoval::NotRequested);
+        assert!(response.warning.is_none());
 
         assert!(state
             .recently_deleted_agents()
@@ -1136,5 +1474,322 @@ mod tests {
             .any(|(action, resource, result)| action == "agent_action"
                 && resource == "a1b2c3d4-0000-1111-2222-333344445555"
                 && result == "STOPPED"));
+    }
+
+    // ──────────────────────────────────────────────
+    // FR-109: chained delete with optional Registrar
+    // registration removal
+    // ──────────────────────────────────────────────
+
+    const CHAIN_AGENT_ID: &str = "a1b2c3d4-0000-1111-2222-333344445555";
+
+    fn chain_agent_uuid() -> Uuid {
+        Uuid::parse_str(CHAIN_AGENT_ID).unwrap()
+    }
+
+    async fn delete_with_flag(state: &AppState) -> Result<DeleteAgentResponse, AppError> {
+        delete_agent(
+            State(state.clone()),
+            Extension(identity_with_role(crate::auth::rbac::Role::Admin)),
+            Path(chain_agent_uuid()),
+            Some(Json(DeleteAgentRequest {
+                remove_registration: true,
+            })),
+        )
+        .await
+        .map(|Json(response)| response.data.expect("delete response"))
+    }
+
+    async fn audit_results(state: &AppState) -> Vec<String> {
+        audit_actions(state)
+            .await
+            .into_iter()
+            .map(|(_, _, result)| result)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn bodyless_delete_keeps_verifier_only_semantics() {
+        // Backward compatibility: no body means remove_registration=false.
+        let verifier = spawn_agent_verifier().await;
+        let registrar = spawn_registrar(reqwest::StatusCode::IM_A_TEAPOT).await;
+        let state = test_state_with_registrar(verifier, registrar);
+
+        let response = delete_agent(
+            State(state.clone()),
+            Extension(identity_with_role(crate::auth::rbac::Role::Admin)),
+            Path(chain_agent_uuid()),
+            None,
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .expect("delete response");
+
+        assert!(response.verifier_deleted);
+        assert_eq!(response.registration, RegistrationRemoval::NotRequested);
+        assert!(response.warning.is_none());
+        let results = audit_results(&state).await;
+        assert!(
+            results.iter().all(|result| !result.contains("REGISTRAR")),
+            "the Registrar must not be contacted or audited without the flag, got: {results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chained_delete_with_registrar_success_records_two_entries() {
+        let verifier = spawn_agent_verifier().await;
+        let registrar = spawn_registrar(reqwest::StatusCode::OK).await;
+        let state = test_state_with_registrar(verifier, registrar);
+
+        let response = delete_with_flag(&state).await.unwrap();
+
+        assert!(response.verifier_deleted);
+        assert_eq!(response.registration, RegistrationRemoval::Removed);
+        assert!(response.warning.is_none());
+
+        let results = audit_results(&state).await;
+        assert_eq!(
+            results.iter().filter(|result| *result == "DELETED").count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| *result == "REGISTRAR_REGISTRATION_DELETED")
+                .count(),
+            1,
+            "the chained delete must record exactly two audit entries (FR-042), got: {results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chained_delete_registrar_404_is_idempotent_success() {
+        let verifier = spawn_agent_verifier().await;
+        let registrar = spawn_registrar(reqwest::StatusCode::NOT_FOUND).await;
+        let state = test_state_with_registrar(verifier, registrar);
+
+        let response = delete_with_flag(&state).await.unwrap();
+
+        assert!(response.verifier_deleted);
+        assert_eq!(response.registration, RegistrationRemoval::NoRegistration);
+        assert!(
+            response.warning.is_none(),
+            "a Registrar 404 must not produce a warning"
+        );
+        let results = audit_results(&state).await;
+        assert!(results.contains(&"DELETED".to_string()));
+        assert!(results.contains(&"REGISTRAR_REGISTRATION_ABSENT".to_string()));
+        assert!(
+            !results.contains(&"REGISTRAR_REGISTRATION_DELETE_FAILED".to_string()),
+            "a Registrar 404 must not be recorded as a failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn chained_delete_registrar_failure_neither_rolls_back_nor_fails() {
+        let (verifier, verifier_deletes) = spawn_agent_verifier_with_counter().await;
+        let registrar = spawn_registrar(reqwest::StatusCode::INTERNAL_SERVER_ERROR).await;
+        let state = test_state_with_registrar(verifier, registrar);
+
+        let response = delete_with_flag(&state).await.unwrap();
+
+        // The Verifier deletion succeeded and must stand.
+        assert!(response.verifier_deleted);
+        assert!(state.recently_deleted_agents().contains(CHAIN_AGENT_ID));
+        assert_eq!(
+            verifier_deletes.delete_count(),
+            1,
+            "the Verifier deletion must not be re-attempted or rolled back"
+        );
+
+        // The Registrar failure surfaces as a warning, never an error.
+        assert_eq!(response.registration, RegistrationRemoval::Failed);
+        let warning = response.warning.expect("a warning must be present");
+        assert_eq!(warning.agent_id, CHAIN_AGENT_ID);
+        assert!(warning.message.contains(CHAIN_AGENT_ID));
+        assert!(
+            warning.message.contains("delete-registration"),
+            "the warning must point at the retry endpoint: {}",
+            warning.message
+        );
+
+        let entries = audit_entries(&state).await;
+        let failure = entries
+            .iter()
+            .find(|entry| entry.result == "REGISTRAR_REGISTRATION_DELETE_FAILED")
+            .expect("the Registrar failure must be audited");
+        assert_eq!(failure.severity, AuditSeverity::Warning);
+        assert!(entries.iter().any(|entry| entry.result == "DELETED"));
+    }
+
+    #[tokio::test]
+    async fn delete_registration_retry_succeeds_when_registrar_removes() {
+        let registrar = spawn_registrar(reqwest::StatusCode::OK).await;
+        let state = test_state_with_registrar(spawn_agent_verifier().await, registrar);
+
+        let response = delete_registration(
+            State(state.clone()),
+            Extension(identity_with_role(crate::auth::rbac::Role::Admin)),
+            Path(chain_agent_uuid()),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .expect("retry response");
+
+        assert_eq!(response.registration, RegistrationRemoval::Removed);
+        assert!(response.warning.is_none());
+        assert!(audit_results(&state)
+            .await
+            .contains(&"REGISTRAR_REGISTRATION_DELETED".to_string()));
+    }
+
+    #[tokio::test]
+    async fn delete_registration_retry_treats_404_as_success() {
+        let registrar = spawn_registrar(reqwest::StatusCode::NOT_FOUND).await;
+        let state = test_state_with_registrar(spawn_agent_verifier().await, registrar);
+
+        let response = delete_registration(
+            State(state.clone()),
+            Extension(identity_with_role(crate::auth::rbac::Role::Admin)),
+            Path(chain_agent_uuid()),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .expect("retry response");
+
+        assert_eq!(response.registration, RegistrationRemoval::NoRegistration);
+        assert!(response.warning.is_none());
+        assert!(audit_results(&state)
+            .await
+            .contains(&"REGISTRAR_REGISTRATION_ABSENT".to_string()));
+    }
+
+    #[tokio::test]
+    async fn operator_cannot_retry_registration_deletion() {
+        // The retry endpoint is Admin-only (SR-003), enforced by route
+        // middleware — so this must go through the real router.
+        use tower::ServiceExt;
+
+        let state = test_state(spawn_agent_verifier().await);
+        let token = state
+            .auth
+            .issue_token(
+                "operator@corp.example",
+                crate::auth::rbac::Role::Operator,
+                None,
+            )
+            .unwrap()
+            .access_token;
+
+        let app = crate::api::routes::build_router(state.clone());
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/agents/{CHAIN_AGENT_ID}/actions/delete-registration"
+                    ))
+                    .method("POST")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        let entries = audit_entries(&state).await;
+        assert!(
+            entries.iter().any(|entry| entry.action == "access_denied"
+                && entry.resource.contains("/actions/delete-registration")),
+            "the denied retry must be audited, got: {entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_chains_registrar_and_summarizes_partial_failures() {
+        let verifier = spawn_agent_verifier().await;
+        let failing = vec![CHAIN_AGENT_ID.to_string()];
+        let registrar = spawn_registrar_failing(failing).await;
+        let state = test_state_with_registrar(verifier, registrar);
+
+        let ok_agent = "d432fbb3-d2f1-4a97-9ef7-75bd81c00000";
+        let request = BulkActionRequest {
+            agent_ids: vec![chain_agent_uuid(), Uuid::parse_str(ok_agent).unwrap()],
+            action: "delete".to_string(),
+            remove_registration: true,
+        };
+
+        let response = bulk_action(
+            State(state.clone()),
+            Extension(identity_with_role(crate::auth::rbac::Role::Admin)),
+            Json(request),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .expect("bulk result");
+
+        // Verifier deletion counts are unaffected by Registrar failures.
+        assert_eq!(response["succeeded"], 2);
+        assert_eq!(response["failed"], 0);
+
+        let registration = &response["registration"];
+        assert_eq!(registration["requested"], true);
+        assert_eq!(registration["succeeded"], 1);
+        assert_eq!(registration["failed"], 1);
+        let failures = registration["failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["agent_id"], CHAIN_AGENT_ID);
+
+        // FR-101 suppression covers the whole selection.
+        assert!(state.recently_deleted_agents().contains(CHAIN_AGENT_ID));
+        assert!(state.recently_deleted_agents().contains(ok_agent));
+
+        // Two audit entries: the Verifier bulk delete plus the
+        // registrar-scoped summary (Warning because one failed).
+        let entries = audit_entries(&state).await;
+        let registrar_entry = entries
+            .iter()
+            .find(|entry| entry.result.starts_with("BULK REGISTRAR DELETE"))
+            .expect("the registrar-scoped bulk entry must be audited");
+        assert_eq!(registrar_entry.severity, AuditSeverity::Warning);
+        assert!(registrar_entry.resource.contains(CHAIN_AGENT_ID));
+        assert!(registrar_entry.resource.contains(ok_agent));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.result.starts_with("BULK DELETE")));
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_without_flag_keeps_verifier_only_response() {
+        let state = test_state(spawn_agent_verifier().await);
+
+        let response = bulk_action(
+            State(state.clone()),
+            Extension(identity_with_role(crate::auth::rbac::Role::Admin)),
+            Json(bulk_delete_request()),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .expect("bulk result");
+
+        assert_eq!(response["registration"]["requested"], false);
+        assert_eq!(response["registration"]["succeeded"], 0);
+        assert_eq!(response["registration"]["failed"], 0);
+        assert_eq!(
+            response["registration"]["failures"]
+                .as_array()
+                .map(Vec::len),
+            Some(0)
+        );
     }
 }

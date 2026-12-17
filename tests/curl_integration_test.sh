@@ -661,6 +661,22 @@ run_stub_test "Operator delete agent rejected" "POST" \
     "/api/agents/${HEALTHY_ID}/actions/delete"
 AUTH_HEADER=("${ADMIN_HEADER[@]}")
 run_post_test "Delete agent"                "/api/agents/${HEALTHY_ID}/actions/delete"
+
+# FR-109: chained delete with optional Registrar registration removal.
+# The registrar mock answers 200 for PUSH_ID and 404 for FAILED_ID
+# (idempotent success); the retry endpoint re-issues only the
+# Registrar deletion.
+run_json_post_test "Delete agent + remove registration" \
+    "/api/agents/${PUSH_ID}/actions/delete" \
+    '{"remove_registration":true}' \
+    ".data.registration" "removed"
+run_json_post_test "Delete agent, registration absent" \
+    "/api/agents/${FAILED_ID}/actions/delete" \
+    '{"remove_registration":true}' \
+    ".data.registration" "no_registration"
+run_post_test "Retry registration deletion" \
+    "/api/agents/${PUSH_ID}/actions/delete-registration" \
+    ".data.registration" "removed"
 echo ""
 
 # -- Alert endpoints --

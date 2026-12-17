@@ -2,13 +2,14 @@
 
 ## Pending Implementation -- Keylime Webtool Backend
 
-### Current Status: ~93% of route handlers fully implemented (74/80)
+### Current Status: ~94% of route handlers fully implemented (75/81)
 
-Of the 80 HTTP route handlers registered in `src/api/routes.rs`:
+Of the 81 HTTP route handlers registered in `src/api/routes.rs`:
 
-- **74 fully implemented** (the 67 previously done plus the seven
+- **75 fully implemented** (the 67 previously done plus the seven
   policy-management handlers: create/update/delete, version history,
-  version diff, rollback, and change approval)
+  version diff, rollback, and change approval — and the FR-109
+  `delete-registration` retry endpoint)
 - **5 stubs** returning `500 not implemented` (attestation incidents,
   alert thresholds, compliance export)
 - **3 placeholders** returning valid JSON with `"status": "not_configured"` (see section 6)
@@ -24,11 +25,11 @@ in `AppState` (`src/state.rs`) and `main.rs` (`src/main.rs`). The
 remaining work is repository-layer stubs and the feature handlers that
 depend on them.
 
-Last refreshed: 2026-12-16 (policy management shipped: FR-034/035
-handlers, repository versioning in both backends, Keylime
-write-through; the spec removed the two-person approval rule — a
-single Admin may approve their own change; previous refresh was
-2026-12-15 after the live verification session).
+Last refreshed: 2026-12-17 (FR-109 chained delete shipped: optional
+Registrar registration removal on the delete endpoints plus the
+`delete-registration` retry endpoint; policy management had shipped
+2026-12-16; previous refresh was 2026-12-15 after the live verification
+session).
 
 ---
 
@@ -108,6 +109,29 @@ single Admin may approve their own change; previous refresh was
   signed test fixtures (`test-data/generate_notification_fixtures.sh`
   + `examples/revocation_publisher.rs` — the keypair is gitignored so
   secret scanners never see a private key)
+- **Chained delete with optional Registrar registration removal
+  (FR-109)** — `POST /api/agents/:id/actions/delete` and
+  `POST /api/agents/bulk` (action=delete) accept an optional
+  `remove_registration` flag (defaults false, so bodyless callers keep
+  upstream `keylime_tenant -c delete` semantics). When set, the backend
+  deletes from the Verifier first, then the Registrar registration
+  (`DELETE /v2/agents/{id}` — the same unversioned-v2 path upstream
+  `registrar_client.doRegistrarDelete` uses; the SRS's `/v2.0` spelling
+  also matches upstream's `/v2[.:minor]` route pattern but is not what
+  upstream tooling sends). The chain is not transactional: a Registrar
+  failure leaves the Verifier deletion in place and returns
+  `registration: "failed"` plus a warning naming the agent; Registrar
+  404 is an idempotent success (`no_registration`). Two audit entries
+  per chained delete (FR-042): `DELETED` and a registrar-scoped entry
+  (`REGISTRAR_REGISTRATION_DELETED`/`_ABSENT`/`_DELETE_FAILED`,
+  Warning severity on failure). Bulk keeps the Verifier counts and adds
+  a `registration` summary with per-agent `failures` (FR-016 pattern).
+  `POST /api/agents/:id/actions/delete-registration` (Admin-only,
+  `require_admin`) is the standalone retry affordance that re-issues
+  ONLY the Registrar deletion. RBAC is unchanged (Delete gating,
+  SR-003). Mockoon registrar mock serves the DELETE routes
+  (`test-data/registrar.json`); curl e2e covers both outcomes
+  (`tests/curl_integration_test.sh`)
 - **Attestation summary KPI source unification (FR-024)** — `GET
   /api/attestations/summary` previously mixed data sources: the verifier's
   cumulative, range-agnostic `attestation_count` fed `total_successful`

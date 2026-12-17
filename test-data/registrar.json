@@ -295,6 +295,78 @@
       "responseMode": null,
       "streamingMode": null,
       "streamingInterval": 0
+    },
+    {
+      "uuid": "route-reg-agent-delete-failed-001",
+      "type": "http",
+      "documentation": "Registrar registration deletion for the failed agent returns 404 (FR-109 idempotent-success case)",
+      "method": "delete",
+      "endpoint": "v2/agents/a1b2c3d4-0000-1111-2222-333344445555",
+      "responses": [
+        {
+          "uuid": "resp-reg-agent-delete-failed-001",
+          "body": "{\"code\": 404, \"status\": \"Agent with ID 'a1b2c3d4-0000-1111-2222-333344445555' not found\", \"results\": {}}",
+          "latency": 0,
+          "statusCode": 404,
+          "label": "Registration not found",
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "bodyType": "INLINE",
+          "filePath": "",
+          "databucketID": "",
+          "sendFileAsBody": false,
+          "rules": [],
+          "rulesOperator": "OR",
+          "disableTemplating": false,
+          "fallbackTo404": false,
+          "default": true,
+          "crudKey": "id",
+          "callbacks": []
+        }
+      ],
+      "responseMode": null,
+      "streamingMode": null,
+      "streamingInterval": 0
+    },
+    {
+      "uuid": "route-reg-agent-delete-001",
+      "type": "http",
+      "documentation": "Delete an agent registration (FR-109 chained delete / retry endpoint)",
+      "method": "delete",
+      "endpoint": "v2/agents/:agent_id",
+      "responses": [
+        {
+          "uuid": "resp-reg-agent-delete-001",
+          "body": "{\"code\": 200, \"status\": \"Success\", \"results\": {}}",
+          "latency": 0,
+          "statusCode": 200,
+          "label": "Registration removed",
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "bodyType": "INLINE",
+          "filePath": "",
+          "databucketID": "",
+          "sendFileAsBody": false,
+          "rules": [],
+          "rulesOperator": "OR",
+          "disableTemplating": false,
+          "fallbackTo404": false,
+          "default": true,
+          "crudKey": "id",
+          "callbacks": []
+        }
+      ],
+      "responseMode": null,
+      "streamingMode": null,
+      "streamingInterval": 0
     }
   ],
   "rootChildren": [
@@ -329,6 +401,14 @@
     {
       "type": "route",
       "uuid": "route-reg-agent-push-nullip-001"
+    },
+    {
+      "type": "route",
+      "uuid": "route-reg-agent-delete-failed-001"
+    },
+    {
+      "type": "route",
+      "uuid": "route-reg-agent-delete-001"
     }
   ],
   "proxyMode": false,

@@ -66,6 +66,19 @@ impl CircuitBreaker {
     }
 }
 
+/// Outcome of removing an agent registration from the Registrar (FR-109).
+///
+/// A missing registration (HTTP 404) is an idempotent success, not an
+/// error: the chained delete only asks the Registrar to forget an agent
+/// that is already gone from the Verifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrarDeleteOutcome {
+    /// The registration existed and the Registrar removed it.
+    Removed,
+    /// The Registrar reported no registration for the agent (HTTP 404).
+    NoRegistration,
+}
+
 /// mTLS client for communicating with Keylime Verifier and Registrar APIs (SR-004).
 ///
 /// Supports both v2 (pull-mode) and v3 (push-mode) API endpoints.
@@ -419,6 +432,43 @@ impl KeylimeClient {
         extract_agent::<RegistrarAgent>(resp.results, agent_id, |a, id| a.agent_id = id)
     }
 
+    /// DELETE /v2/agents/{agent_id} -- remove an agent registration from
+    /// the Registrar (FR-109).
+    ///
+    /// Path note: upstream Keylime registers this as
+    /// `/v2[.:minor]/agents/:agent_id` and its own client
+    /// (`keylime/registrar_client.py::doRegistrarDelete`, used by
+    /// `keylime_tenant -c delete`) sends the unversioned `/v2/` alias —
+    /// the same prefix every other call in this client uses. The SRS's
+    /// `/v2.0/` spelling matches the route pattern too, but is not what
+    /// upstream tooling sends.
+    ///
+    /// Keylime offers no transactional delete, so callers issue this as a
+    /// separate step after the Verifier deletion. A 404 means the agent
+    /// was never registered (or is already gone) and is therefore an
+    /// idempotent success — it is mapped to
+    /// [`RegistrarDeleteOutcome::NoRegistration`] *before* the generic
+    /// status-error mapping runs.
+    ///
+    /// Like the other Registrar methods, this neither consults nor trips
+    /// the Verifier circuit breaker, and it deliberately does not
+    /// introduce a Registrar breaker of its own (matching
+    /// `probe_registrar`).
+    pub async fn delete_registrar_agent(
+        &self,
+        agent_id: &str,
+    ) -> AppResult<RegistrarDeleteOutcome> {
+        let url = format!("{}/v2/agents/{}", self.registrar_url, agent_id);
+        let resp = self.http.delete(&url).send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(RegistrarDeleteOutcome::NoRegistration);
+        }
+        if resp.status().is_success() {
+            return Ok(RegistrarDeleteOutcome::Removed);
+        }
+        Err(verifier_status_error(resp).await)
+    }
+
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
@@ -528,8 +578,9 @@ fn extract_agent<T: serde::de::DeserializeOwned>(
     Ok(agent)
 }
 
-/// Translate a non-success Verifier mutation response into an
-/// application error, preserving the response body for diagnostics.
+/// Translate a non-success Keylime mutation response (Verifier or
+/// Registrar) into an application error, preserving the response body
+/// for diagnostics.
 async fn verifier_status_error(resp: reqwest::Response) -> AppError {
     let status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
@@ -902,5 +953,79 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Internal(_)));
+    }
+
+    /// Spawn an in-process Registrar answering agent-registration
+    /// deletions with the given status.
+    async fn spawn_registrar(status: axum::http::StatusCode) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let answer = move || async move { status };
+        let app = axum::Router::new().route("/v2/agents/{agent_id}", axum::routing::delete(answer));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        addr
+    }
+
+    async fn registrar_client_for(addr: std::net::SocketAddr) -> KeylimeClient {
+        KeylimeClient::new(KeylimeConfig {
+            verifier_url: "http://localhost:3000".into(),
+            registrar_url: format!("http://{addr}"),
+            mtls: None,
+            timeout_secs: 5,
+            observation_interval_secs: 30,
+            circuit_breaker: Default::default(),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn registrar_delete_success_maps_to_removed() {
+        let addr = spawn_registrar(axum::http::StatusCode::OK).await;
+        let client = registrar_client_for(addr).await;
+
+        let outcome = client.delete_registrar_agent("agent-1").await.unwrap();
+        assert_eq!(outcome, RegistrarDeleteOutcome::Removed);
+    }
+
+    #[tokio::test]
+    async fn registrar_delete_not_found_maps_to_no_registration() {
+        let addr = spawn_registrar(axum::http::StatusCode::NOT_FOUND).await;
+        let client = registrar_client_for(addr).await;
+
+        let outcome = client.delete_registrar_agent("ghost").await.unwrap();
+        assert_eq!(outcome, RegistrarDeleteOutcome::NoRegistration);
+    }
+
+    #[tokio::test]
+    async fn registrar_delete_conflict_maps_to_app_conflict() {
+        let addr = spawn_registrar(axum::http::StatusCode::CONFLICT).await;
+        let client = registrar_client_for(addr).await;
+
+        let err = client.delete_registrar_agent("agent-1").await.unwrap_err();
+        assert!(matches!(err, AppError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn registrar_delete_server_error_maps_to_app_internal() {
+        let addr = spawn_registrar(axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
+        let client = registrar_client_for(addr).await;
+
+        let err = client.delete_registrar_agent("agent-1").await.unwrap_err();
+        assert!(matches!(err, AppError::Internal(_)));
+    }
+
+    #[tokio::test]
+    async fn registrar_delete_does_not_trip_verifier_breaker() {
+        let addr = spawn_registrar(axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
+        let client = registrar_client_for(addr).await;
+
+        assert!(
+            client.delete_registrar_agent("agent-1").await.is_err(),
+            "the Registrar mock answers 500, so the deletion must fail"
+        );
+        assert!(
+            client.verifier_available().await,
+            "Registrar failures must not affect the Verifier circuit breaker"
+        );
     }
 }
