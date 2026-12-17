@@ -1008,6 +1008,69 @@ mod tests {
     }
 
     // ──────────────────────────────────────────────
+    // 9c. Behavioral equivalence: list_failures honors the time range
+    // ──────────────────────────────────────────────
+
+    async fn assert_list_failures_range_contract(
+        attestation: &Arc<dyn AttestationRepository>,
+        label: &str,
+    ) {
+        let start = Utc::now() - Duration::hours(1);
+        let end = Utc::now() + Duration::hours(1);
+
+        let failures = attestation.list_failures(start, end).await.unwrap();
+        assert!(
+            failures.is_empty(),
+            "[{label}] empty repo should list no failures"
+        );
+
+        let mut in_range = make_attestation_result(false);
+        in_range.timestamp = Utc::now();
+        let mut out_of_range = make_attestation_result(false);
+        out_of_range.timestamp = Utc::now() - Duration::days(40);
+        attestation.store_result(&in_range).await.unwrap();
+        attestation.store_result(&out_of_range).await.unwrap();
+        // Successful records must never be listed as failures.
+        attestation
+            .store_result(&make_attestation_result(true))
+            .await
+            .unwrap();
+
+        let failures = attestation.list_failures(start, end).await.unwrap();
+        assert_eq!(
+            failures.len(),
+            1,
+            "[{label}] only the in-range unsuccessful record should be listed"
+        );
+        assert_eq!(failures[0].id, in_range.id);
+        assert!(!failures[0].success);
+
+        let future_start = Utc::now() + Duration::hours(10);
+        let future_end = Utc::now() + Duration::hours(11);
+        let failures = attestation
+            .list_failures(future_start, future_end)
+            .await
+            .unwrap();
+        assert!(
+            failures.is_empty(),
+            "[{label}] out-of-range window should list no failures"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_failures_range_equivalence_in_memory() {
+        let repos = Repositories::in_memory();
+        assert_list_failures_range_contract(&repos.attestation, "in-memory").await;
+    }
+
+    #[tokio::test]
+    async fn list_failures_range_equivalence_sqlite() {
+        let db = test_db().await;
+        let repos = db.repositories();
+        assert_list_failures_range_contract(&repos.attestation, "sqlite").await;
+    }
+
+    // ──────────────────────────────────────────────
     // 10. Behavioral equivalence: count_agent_failures
     // ──────────────────────────────────────────────
 

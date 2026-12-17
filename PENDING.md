@@ -146,6 +146,32 @@ session).
   165 → 11241, success rate 1.92% → ~57.1%; the summary cards now match
   the summed timeline buckets. Handler tests plus an in-memory/SQLite
   consistency contract cover the behavior
+- **Stored failure semantics for the Failed-Attestations drill-down
+  (FR-024/025/082/087/099)** — push-mode agents observed in a failed
+  state were stored as `UNKNOWN` / "Agent in Fail state", and
+  `GET /api/attestations/failures` (FR-025) synthesized entries from
+  *current* agent states while ignoring the `range` parameter — so it
+  returned `[]` whenever the fleet had recovered and misclassified
+  push-mode FAIL as `ATTESTATION_TIMEOUT`. Now:
+  `classify_failure_type()` has explicit arms for push `Fail`/pull
+  `Failed`, refined from the verifier's `last_event_id` (FR-099;
+  upstream Keylime event format `component.[sub_component].event_id`
+  with components `qoute_validation`/`ima`/`measured_boot`/
+  `pcr_validation` mapping to QUOTE_INVALID/POLICY_VIOLATION/
+  BOOT_VIOLATION/PCR_MISMATCH; anything else stays UNKNOWN as the true
+  fallback); `build_attestation_result()` stores a `failure_reason`
+  carrying the verifier-reported `severity_level`/`last_event_id`
+  verbatim; and `get_failures()` categorizes the STORED records from
+  `attestation_repo.list_failures(range_start, range_end)` (refreshing
+  observations first, like the other attestation reads), preserving the
+  `{agent_id, failure_type, severity, timestamp, detail}` shape with
+  canonical UUID agent_ids (FR-082) and FailureType SCREAMING_SNAKE_CASE
+  values consistent with the `query_counts` `'TIMEOUT'` SQL and the
+  frontend's failed-vs-timed_out split. The mock verifier's push-FAIL
+  agent now carries `severity_level`/`last_event_id` so the Mockoon
+  e2e covers the refinement; handler unit tests, an in-memory/SQLite
+  `list_failures` range contract, and the Mockoon integration test
+  cover every changed branch
 
 **Verified end-to-end on 2026-12-15** against a live dev deployment
 (SQLite persistence, mock Keylime fleet from `test-data/verifier.json`,
