@@ -7,15 +7,15 @@ mod tests {
 
     use crate::audit::logger::{AuditEntryParams, AuditLogger, AuditSeverity};
     use crate::models::alert::{Alert, AlertSeverity, AlertState, AlertType};
-    use crate::models::attestation::{AttestationResult, FailureType};
+    use crate::models::attestation::{AttestationResult, FailureResultFilter, FailureType};
     use crate::models::notification::{
         KeylimeNotificationType, NotificationFilter, NotificationRecord, NotificationSourceChannel,
     };
     use crate::models::policy::{ApprovalStatus, Policy, PolicyChange, PolicyKind};
     use crate::repository::sqlite::{insert_alert, test_db};
     use crate::repository::{
-        AlertRepository, AttestationRepository, AuditRepository, NotificationRepository,
-        Repositories,
+        AlertRepository, AttestationRepository, AuditRepository, FailureFilter,
+        NotificationRepository, Repositories,
     };
 
     fn make_test_policy(id: &str, name: &str) -> Policy {
@@ -1018,11 +1018,15 @@ mod tests {
         let start = Utc::now() - Duration::hours(1);
         let end = Utc::now() + Duration::hours(1);
 
-        let failures = attestation.list_failures(start, end).await.unwrap();
+        let failures = attestation
+            .list_failures(FailureFilter::new(start, end))
+            .await
+            .unwrap();
         assert!(
-            failures.is_empty(),
+            failures.items.is_empty(),
             "[{label}] empty repo should list no failures"
         );
+        assert_eq!(failures.total_items, 0);
 
         let mut in_range = make_attestation_result(false);
         in_range.timestamp = Utc::now();
@@ -1036,23 +1040,27 @@ mod tests {
             .await
             .unwrap();
 
-        let failures = attestation.list_failures(start, end).await.unwrap();
+        let failures = attestation
+            .list_failures(FailureFilter::new(start, end))
+            .await
+            .unwrap();
         assert_eq!(
-            failures.len(),
+            failures.items.len(),
             1,
             "[{label}] only the in-range unsuccessful record should be listed"
         );
-        assert_eq!(failures[0].id, in_range.id);
-        assert!(!failures[0].success);
+        assert_eq!(failures.total_items, 1);
+        assert_eq!(failures.items[0].agent_id, in_range.agent_id);
+        assert_eq!(failures.items[0].failure_type, FailureType::QuoteInvalid);
 
         let future_start = Utc::now() + Duration::hours(10);
         let future_end = Utc::now() + Duration::hours(11);
         let failures = attestation
-            .list_failures(future_start, future_end)
+            .list_failures(FailureFilter::new(future_start, future_end))
             .await
             .unwrap();
         assert!(
-            failures.is_empty(),
+            failures.items.is_empty(),
             "[{label}] out-of-range window should list no failures"
         );
     }
@@ -1068,6 +1076,113 @@ mod tests {
         let db = test_db().await;
         let repos = db.repositories();
         assert_list_failures_range_contract(&repos.attestation, "sqlite").await;
+    }
+
+    // ──────────────────────────────────────────────
+    // 9d. Behavioral equivalence: list_failures pagination (FR-112)
+    // ──────────────────────────────────────────────
+
+    async fn assert_list_failures_pagination_contract(
+        attestation: &Arc<dyn AttestationRepository>,
+        label: &str,
+    ) {
+        let now = Utc::now();
+        let start = now - Duration::hours(1);
+        let end = now + Duration::hours(1);
+
+        for i in 0..33 {
+            let mut failed = make_attestation_result(false);
+            failed.timestamp = now - Duration::minutes(i);
+            attestation.store_result(&failed).await.unwrap();
+        }
+        for i in 0..5 {
+            let mut timeout = make_attestation_result(false);
+            timeout.failure_type = Some(FailureType::Timeout);
+            timeout.timestamp = now - Duration::minutes(40 + i);
+            attestation.store_result(&timeout).await.unwrap();
+        }
+        attestation
+            .store_result(&make_attestation_result(true))
+            .await
+            .unwrap();
+
+        // Defaults: page 1 of 25 over the whole filtered set.
+        let page = attestation
+            .list_failures(FailureFilter::new(start, end))
+            .await
+            .unwrap();
+        assert_eq!(page.page, 1, "[{label}] default page");
+        assert_eq!(page.page_size, 25, "[{label}] default page_size");
+        assert_eq!(page.items.len(), 25, "[{label}] default items");
+        assert_eq!(page.total_items, 38, "[{label}] unfiltered total");
+        assert_eq!(page.total_pages, 2, "[{label}] unfiltered pages");
+
+        // Newest first.
+        assert!(
+            page.items[0].timestamp >= page.items[24].timestamp,
+            "[{label}] failures must be newest-first"
+        );
+
+        // Second page holds the remainder, no overlap with page 1.
+        let mut filter = FailureFilter::new(start, end);
+        filter.page = 2;
+        let second = attestation.list_failures(filter.clone()).await.unwrap();
+        assert_eq!(second.items.len(), 13, "[{label}] second page items");
+        assert_eq!(second.total_items, 38, "[{label}] second page total");
+
+        // FR-110 result filter composes with pagination + range.
+        filter.page = 1;
+        filter.result = Some(FailureResultFilter::Failed);
+        let failed_page = attestation.list_failures(filter.clone()).await.unwrap();
+        assert_eq!(failed_page.total_items, 33, "[{label}] failed total");
+        assert_eq!(failed_page.total_pages, 2, "[{label}] failed pages");
+        assert!(
+            failed_page
+                .items
+                .iter()
+                .all(|f| f.failure_type != FailureType::Timeout),
+            "[{label}] failed filter must exclude TIMEOUT"
+        );
+
+        filter.result = Some(FailureResultFilter::TimedOut);
+        let timeout_page = attestation.list_failures(filter.clone()).await.unwrap();
+        assert_eq!(timeout_page.total_items, 5, "[{label}] timed_out total");
+        assert!(
+            timeout_page
+                .items
+                .iter()
+                .all(|f| f.failure_type == FailureType::Timeout),
+            "[{label}] timed_out filter must only return TIMEOUT"
+        );
+
+        // Page beyond the last: empty items, correct totals, no error.
+        filter.result = Some(FailureResultFilter::Failed);
+        filter.page = 99;
+        let beyond = attestation.list_failures(filter.clone()).await.unwrap();
+        assert!(beyond.items.is_empty(), "[{label}] beyond-last items");
+        assert_eq!(beyond.total_items, 33, "[{label}] beyond-last total");
+        assert_eq!(beyond.total_pages, 2, "[{label}] beyond-last pages");
+
+        // Excessive page_size clamps to the cap and reports it served.
+        let mut filter = FailureFilter::new(start, end);
+        filter.page_size = 5_000;
+        let clamped = attestation.list_failures(filter).await.unwrap();
+        assert_eq!(clamped.page_size, 100, "[{label}] clamped page_size");
+        assert_eq!(clamped.items.len(), 38, "[{label}] clamped items");
+        assert_eq!(clamped.total_pages, 1, "[{label}] clamped pages");
+    }
+
+    #[tokio::test]
+    async fn list_failures_pagination_equivalence_in_memory() {
+        let repos = Repositories::in_memory();
+        assert_list_failures_pagination_contract(&repos.attestation, "in-memory").await;
+    }
+
+    #[tokio::test]
+    async fn list_failures_pagination_equivalence_sqlite() {
+        let db = test_db().await;
+        let repos = db.repositories();
+        assert_list_failures_pagination_contract(&repos.attestation, "sqlite").await;
     }
 
     // ──────────────────────────────────────────────

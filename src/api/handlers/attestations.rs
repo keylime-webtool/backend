@@ -7,15 +7,16 @@ use serde::Deserialize;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::api::response::ApiResponse;
+use crate::api::response::{ApiResponse, PaginatedResponse};
 use crate::error::{AppError, AppResult};
 use crate::keylime::models::VerifierAgent;
 use crate::models::agent::AgentState;
 use crate::models::attestation::{
-    AttestationResult, CorrelatedIncident, FailureType, PipelineResult, PipelineStage, StageStatus,
-    TimelineBucket,
+    AttestationFailure, AttestationResult, CorrelatedIncident, FailureResultFilter, FailureType,
+    PipelineResult, PipelineStage, StageStatus, TimelineBucket,
 };
 use crate::models::kpi::AttestationSummary;
+use crate::repository::{FailureFilter, DEFAULT_FAILURES_PAGE_SIZE, MAX_FAILURES_PAGE_SIZE};
 use crate::state::AppState;
 
 /// Query parameters for attestation analytics time range (FR-005).
@@ -26,13 +27,93 @@ pub struct TimeRangeParams {
     pub end: Option<String>,
 }
 
+/// Query parameters for the paginated failure list (FR-112).
+///
+/// `page`/`page_size` are signed so values below 1 (including
+/// negatives) reach validation and are rejected with a named 400
+/// instead of a generic deserialization error.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FailureListParams {
+    pub range: Option<String>,
+    pub start: Option<String>,
+    pub end: Option<String>,
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+    pub result: Option<String>,
+}
+
+/// Environment variable overriding the failure-list page-size cap
+/// (default [`MAX_FAILURES_PAGE_SIZE`], FR-112 "configurable maximum").
+pub const FAILURES_MAX_PAGE_SIZE_ENV: &str = "ATTESTATION_FAILURES_MAX_PAGE_SIZE";
+
+/// The configured maximum page size: the env override when it parses
+/// to a positive integer, otherwise the FR-112 default of 100.
+fn failures_max_page_size() -> u64 {
+    failures_max_page_size_from(std::env::var(FAILURES_MAX_PAGE_SIZE_ENV).ok())
+}
+
+fn failures_max_page_size_from(raw: Option<String>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|maximum| *maximum > 0)
+        .unwrap_or(MAX_FAILURES_PAGE_SIZE)
+}
+
+/// Pagination + result filter validated at the handler boundary
+/// (FR-112): `page`/`page_size` below 1 are rejected naming the
+/// offending parameter, and an excessive `page_size` is clamped to
+/// the configured cap (and reported as served).
+#[derive(Debug, PartialEq)]
+struct ValidatedFailureQuery {
+    page: u64,
+    page_size: u64,
+    result: Option<FailureResultFilter>,
+    max_page_size: u64,
+}
+
+fn validate_failure_query(params: &FailureListParams) -> AppResult<ValidatedFailureQuery> {
+    let page = match params.page {
+        Some(page) if page < 1 => {
+            return Err(AppError::BadRequest(format!(
+                "invalid 'page' parameter: must be >= 1 (got {page})"
+            )));
+        }
+        Some(page) => page as u64,
+        None => 1,
+    };
+    let requested_page_size = match params.page_size {
+        Some(page_size) if page_size < 1 => {
+            return Err(AppError::BadRequest(format!(
+                "invalid 'page_size' parameter: must be >= 1 (got {page_size})"
+            )));
+        }
+        Some(page_size) => page_size as u64,
+        None => DEFAULT_FAILURES_PAGE_SIZE,
+    };
+    let max_page_size = failures_max_page_size();
+    Ok(ValidatedFailureQuery {
+        page,
+        page_size: requested_page_size.min(max_page_size),
+        result: parse_result_filter(params.result.as_deref())?,
+        max_page_size,
+    })
+}
+
+fn parse_result_filter(raw: Option<&str>) -> AppResult<Option<FailureResultFilter>> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some("failed") => Ok(Some(FailureResultFilter::Failed)),
+        Some("timed_out") => Ok(Some(FailureResultFilter::TimedOut)),
+        Some(other) => Err(AppError::BadRequest(format!(
+            "invalid 'result' parameter: expected 'failed' or 'timed_out' (got '{other}')"
+        ))),
+    }
+}
+
 /// Parse a range string like "1h", "6h", "24h", "7d", "30d" into a Duration.
 /// Returns the duration and the start time (now - duration).
-fn parse_range(params: &TimeRangeParams) -> (DateTime<Utc>, DateTime<Utc>) {
+fn parse_range(range: Option<&str>) -> (DateTime<Utc>, DateTime<Utc>) {
     let now = Utc::now();
-    let duration = params
-        .range
-        .as_deref()
+    let duration = range
         .and_then(|r| {
             let r = r.trim();
             if let Some(hours) = r.strip_suffix('h') {
@@ -272,7 +353,7 @@ pub async fn get_summary(
     State(state): State<AppState>,
     Query(params): Query<TimeRangeParams>,
 ) -> AppResult<Json<ApiResponse<AttestationSummary>>> {
-    let (range_start, range_end) = parse_range(&params);
+    let (range_start, range_end) = parse_range(params.range.as_deref());
 
     record_agent_observations(&state).await;
 
@@ -294,7 +375,7 @@ pub async fn get_timeline(
     State(state): State<AppState>,
     Query(params): Query<TimeRangeParams>,
 ) -> AppResult<Json<ApiResponse<Vec<TimelineBucket>>>> {
-    let (range_start, range_end) = parse_range(&params);
+    let (range_start, range_end) = parse_range(params.range.as_deref());
 
     record_agent_observations(&state).await;
 
@@ -323,13 +404,13 @@ pub async fn list_attestations(
     State(state): State<AppState>,
     Query(params): Query<TimeRangeParams>,
 ) -> AppResult<Json<ApiResponse<Vec<AttestationResult>>>> {
-    let (range_start, range_end) = parse_range(&params);
+    let (range_start, range_end) = parse_range(params.range.as_deref());
 
     record_agent_observations(&state).await;
 
     let stored = state
         .attestation_repo
-        .list_failures(range_start, range_end)
+        .list_failure_results(range_start, range_end)
         .await?;
 
     if !stored.is_empty() {
@@ -359,7 +440,8 @@ pub async fn list_attestations(
     Ok(Json(ApiResponse::ok(results)))
 }
 
-/// GET /api/attestations/failures -- Failure categorization (FR-025).
+/// GET /api/attestations/failures -- Paginated failure categorization
+/// (FR-025, FR-112).
 ///
 /// Categorizes the stored failure records collected by the observation
 /// pipeline (FR-087) within the requested range. Reading the same
@@ -370,10 +452,21 @@ pub async fn list_attestations(
 /// current-state synthesis ignored the range, misclassified push-mode
 /// FAIL as `ATTESTATION_TIMEOUT`, and returned `[]` whenever the fleet
 /// had recovered, so it was replaced by the stored records.
+///
+/// Every successful response is one page inside the standard
+/// `PaginatedResponse` wrapper (FR-112): `page` (1-based, default 1)
+/// and `page_size` (default 25, capped at the configurable maximum,
+/// default 100) select the slice, and the optional `result` filter
+/// (`failed` | `timed_out`, FR-110) composes with the range — totals
+/// always describe the filtered set. There is no unbounded mode.
 pub async fn get_failures(
     State(state): State<AppState>,
-    Query(params): Query<TimeRangeParams>,
-) -> AppResult<Json<ApiResponse<Vec<serde_json::Value>>>> {
+    Query(params): Query<FailureListParams>,
+) -> AppResult<Json<ApiResponse<PaginatedResponse<AttestationFailure>>>> {
+    // Validate pagination + result first so a malformed request fails
+    // fast with a named 400, before any Keylime observation traffic.
+    let query = validate_failure_query(&params)?;
+
     // Refresh observations first so freshly-failed agents appear even on
     // the first request after startup (same pattern as the other
     // attestation read endpoints). If the verifier is unreachable, the
@@ -382,32 +475,19 @@ pub async fn get_failures(
 
     // Parse the range AFTER recording so observations stored during this
     // request carry timestamps within [range_start, range_end].
-    let (range_start, range_end) = parse_range(&params);
+    let (range_start, range_end) = parse_range(params.range.as_deref());
 
-    let stored = state
-        .attestation_repo
-        .list_failures(range_start, range_end)
-        .await?;
+    let filter = FailureFilter {
+        start: range_start,
+        end: range_end,
+        result: query.result,
+        page: query.page,
+        page_size: query.page_size,
+        max_page_size: query.max_page_size,
+    };
+    let page = state.attestation_repo.list_failures(filter).await?;
 
-    let failures = stored
-        .iter()
-        .map(|result| {
-            let failure_type = result.failure_type.unwrap_or(FailureType::Unknown);
-            serde_json::json!({
-                // Canonical UUID string, hyperlink-friendly (FR-082).
-                "agent_id": result.agent_id,
-                "failure_type": failure_type,
-                "severity": failure_type.default_severity(),
-                "timestamp": result.timestamp,
-                "detail": result
-                    .failure_reason
-                    .clone()
-                    .unwrap_or_else(|| "Attestation failed".into()),
-            })
-        })
-        .collect();
-
-    Ok(Json(ApiResponse::ok(failures)))
+    Ok(Json(ApiResponse::ok(page)))
 }
 
 /// GET /api/attestations/incidents -- Correlated incidents (FR-026, FR-027).
@@ -1165,12 +1245,38 @@ mod tests {
         }
     }
 
-    fn range_params(range: &str) -> TimeRangeParams {
-        TimeRangeParams {
+    fn range_params(range: &str) -> FailureListParams {
+        FailureListParams {
             range: Some(range.into()),
             start: None,
             end: None,
+            page: None,
+            page_size: None,
+            result: None,
         }
+    }
+
+    async fn seed_failures(state: &AppState, count: usize, failure_type: FailureType) {
+        let agent_id = Uuid::parse_str("b1b2c3d4-0000-1111-2222-333344445555").unwrap();
+        for i in 0..count {
+            state
+                .attestation_repo
+                .store_result(&stored_failure(
+                    agent_id,
+                    Utc::now() - Duration::minutes(i as i64),
+                    failure_type,
+                ))
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn failures_page(
+        state: AppState,
+        params: FailureListParams,
+    ) -> PaginatedResponse<AttestationFailure> {
+        let Json(response) = get_failures(State(state), Query(params)).await.unwrap();
+        response.data.expect("response carries data")
     }
 
     #[tokio::test]
@@ -1196,21 +1302,21 @@ mod tests {
             .await
             .unwrap();
 
-        let Json(response) = get_failures(State(state), Query(range_params("1h")))
-            .await
-            .unwrap();
-        let failures = response.data.expect("response carries data");
+        let page = failures_page(state, range_params("1h")).await;
 
         assert_eq!(
-            failures.len(),
+            page.items.len(),
             1,
-            "only the in-range record must be returned, got {failures:?}"
+            "only the in-range record must be returned"
         );
-        assert_eq!(failures[0]["agent_id"], agent_id.to_string());
-        assert_eq!(failures[0]["failure_type"], "QUOTE_INVALID");
-        assert_eq!(failures[0]["severity"], "CRITICAL");
-        assert!(failures[0]["timestamp"].is_string());
-        assert!(failures[0]["detail"].as_str().unwrap().contains("Agent in"));
+        assert_eq!(page.total_items, 1);
+        assert_eq!(page.items[0].agent_id, agent_id);
+        assert_eq!(page.items[0].failure_type, FailureType::QuoteInvalid);
+        assert_eq!(
+            page.items[0].severity,
+            crate::models::attestation::FailureSeverity::Critical
+        );
+        assert!(page.items[0].detail.contains("Agent in"));
     }
 
     #[tokio::test]
@@ -1231,14 +1337,11 @@ mod tests {
             .await
             .unwrap();
 
-        let Json(response) = get_failures(State(state), Query(range_params("24h")))
-            .await
-            .unwrap();
-        let failures = response.data.expect("response carries data");
+        let page = failures_page(state, range_params("24h")).await;
 
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0]["agent_id"], agent_id.to_string());
-        assert_eq!(failures[0]["failure_type"], "POLICY_VIOLATION");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].agent_id, agent_id);
+        assert_eq!(page.items[0].failure_type, FailureType::PolicyViolation);
     }
 
     #[tokio::test]
@@ -1265,14 +1368,14 @@ mod tests {
             .await
             .unwrap();
 
-        let Json(response) = get_failures(State(state), Query(range_params("1h")))
-            .await
-            .unwrap();
-        let failures = response.data.expect("response carries data");
+        let page = failures_page(state, range_params("1h")).await;
 
-        assert_eq!(failures.len(), 2);
-        for entry in &failures {
-            // The frontend splits failed vs timed_out on failure_type.
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.total_items, 2);
+        // The frontend splits failed vs timed_out on failure_type; the
+        // wire shape of each item must keep all five fields.
+        for entry in &page.items {
+            let value = serde_json::to_value(entry).unwrap();
             for key in [
                 "agent_id",
                 "failure_type",
@@ -1280,12 +1383,17 @@ mod tests {
                 "timestamp",
                 "detail",
             ] {
-                assert!(entry.get(key).is_some(), "entry must carry {key}: {entry}");
+                assert!(value.get(key).is_some(), "entry must carry {key}: {value}");
             }
         }
-        let types: Vec<&serde_json::Value> = failures.iter().map(|f| &f["failure_type"]).collect();
-        assert!(types.contains(&&serde_json::json!("TIMEOUT")));
-        assert!(types.contains(&&serde_json::json!("UNKNOWN")));
+        assert!(page
+            .items
+            .iter()
+            .any(|f| f.failure_type == FailureType::Timeout));
+        assert!(page
+            .items
+            .iter()
+            .any(|f| f.failure_type == FailureType::Unknown));
     }
 
     #[tokio::test]
@@ -1303,17 +1411,236 @@ mod tests {
             .await
             .unwrap();
 
-        let Json(response) = get_failures(
-            State(state),
-            Query(TimeRangeParams {
+        let page = failures_page(
+            state,
+            FailureListParams {
                 range: None,
                 start: None,
                 end: None,
-            }),
+                page: None,
+                page_size: None,
+                result: None,
+            },
         )
-        .await
-        .unwrap();
-        let failures = response.data.expect("response carries data");
-        assert!(failures.is_empty(), "out-of-range record must be excluded");
+        .await;
+        assert!(
+            page.items.is_empty(),
+            "out-of-range record must be excluded"
+        );
+        assert_eq!(page.total_items, 0);
+    }
+
+    // ── FR-112: paginated failure list ──
+
+    #[tokio::test]
+    async fn get_failures_defaults_to_first_page_of_25() {
+        let state = test_app_state();
+        seed_failures(&state, 30, FailureType::QuoteInvalid).await;
+
+        let page = failures_page(state, range_params("24h")).await;
+        assert_eq!(page.page, 1);
+        assert_eq!(page.page_size, 25);
+        assert_eq!(page.items.len(), 25);
+        assert_eq!(page.total_items, 30);
+        assert_eq!(page.total_pages, 2);
+    }
+
+    #[tokio::test]
+    async fn get_failures_serves_explicit_page_and_size() {
+        let state = test_app_state();
+        seed_failures(&state, 30, FailureType::QuoteInvalid).await;
+
+        let mut params = range_params("24h");
+        params.page = Some(2);
+        params.page_size = Some(25);
+        let page = failures_page(state.clone(), params).await;
+        assert_eq!(page.page, 2);
+        assert_eq!(page.items.len(), 5);
+        assert_eq!(page.total_items, 30);
+        assert_eq!(page.total_pages, 2);
+
+        let mut params = range_params("24h");
+        params.page = Some(2);
+        params.page_size = Some(10);
+        let page = failures_page(state, params).await;
+        assert_eq!(page.page_size, 10);
+        assert_eq!(page.items.len(), 10);
+        assert_eq!(page.total_pages, 3);
+    }
+
+    #[tokio::test]
+    async fn get_failures_rejects_page_below_one() {
+        let state = test_app_state();
+        for invalid in [0, -1] {
+            let mut params = range_params("1h");
+            params.page = Some(invalid);
+            let err = get_failures(State(state.clone()), Query(params))
+                .await
+                .unwrap_err();
+            match err {
+                AppError::BadRequest(message) => {
+                    assert!(
+                        message.contains("'page'"),
+                        "message must name page: {message}"
+                    );
+                }
+                other => panic!("expected BadRequest, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_failures_rejects_page_size_below_one() {
+        let state = test_app_state();
+        for invalid in [0, -5] {
+            let mut params = range_params("1h");
+            params.page_size = Some(invalid);
+            let err = get_failures(State(state.clone()), Query(params))
+                .await
+                .unwrap_err();
+            match err {
+                AppError::BadRequest(message) => {
+                    assert!(
+                        message.contains("'page_size'"),
+                        "message must name page_size: {message}"
+                    );
+                }
+                other => panic!("expected BadRequest, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_failures_clamps_excessive_page_size_to_cap() {
+        let state = test_app_state();
+        seed_failures(&state, 3, FailureType::QuoteInvalid).await;
+
+        let mut params = range_params("24h");
+        params.page_size = Some(5000);
+        let page = failures_page(state, params).await;
+        assert_eq!(page.page_size, MAX_FAILURES_PAGE_SIZE);
+        assert_eq!(page.items.len(), 3);
+    }
+
+    #[test]
+    fn failures_max_page_size_falls_back_to_default() {
+        assert_eq!(failures_max_page_size_from(None), MAX_FAILURES_PAGE_SIZE);
+        assert_eq!(
+            failures_max_page_size_from(Some("0".into())),
+            MAX_FAILURES_PAGE_SIZE
+        );
+        assert_eq!(
+            failures_max_page_size_from(Some("not-a-number".into())),
+            MAX_FAILURES_PAGE_SIZE
+        );
+        assert_eq!(failures_max_page_size_from(Some("50".into())), 50);
+    }
+
+    #[tokio::test]
+    async fn get_failures_page_beyond_last_is_empty_with_totals() {
+        let state = test_app_state();
+        seed_failures(&state, 30, FailureType::QuoteInvalid).await;
+
+        let mut params = range_params("24h");
+        params.page = Some(21);
+        let page = failures_page(state, params).await;
+        assert!(page.items.is_empty());
+        assert_eq!(page.page, 21);
+        assert_eq!(page.total_items, 30);
+        assert_eq!(page.total_pages, 2);
+    }
+
+    #[tokio::test]
+    async fn get_failures_pagination_composes_with_result_filter() {
+        let state = test_app_state();
+        seed_failures(&state, 33, FailureType::QuoteInvalid).await;
+        seed_failures(&state, 7, FailureType::Timeout).await;
+
+        let mut params = range_params("24h");
+        params.result = Some("failed".into());
+        let page = failures_page(state.clone(), params).await;
+        assert_eq!(page.items.len(), 25);
+        assert_eq!(page.total_items, 33);
+        assert_eq!(page.total_pages, 2);
+        assert!(page
+            .items
+            .iter()
+            .all(|f| f.failure_type != FailureType::Timeout));
+
+        let mut params = range_params("24h");
+        params.result = Some("timed_out".into());
+        let page = failures_page(state.clone(), params.clone()).await;
+        assert_eq!(page.total_items, 7);
+        assert_eq!(page.total_pages, 1);
+        assert!(page
+            .items
+            .iter()
+            .all(|f| f.failure_type == FailureType::Timeout));
+
+        params.page = Some(2);
+        params.result = Some("failed".into());
+        let page = failures_page(state, params).await;
+        assert_eq!(page.items.len(), 8);
+        assert_eq!(page.total_items, 33);
+    }
+
+    #[tokio::test]
+    async fn get_failures_result_filter_composes_with_range() {
+        let state = test_app_state();
+        let agent_id = Uuid::new_v4();
+        // In-range failures (2) and out-of-range failures (3): the range
+        // filter must shrink the totals before pagination.
+        for _ in 0..2 {
+            state
+                .attestation_repo
+                .store_result(&stored_failure(
+                    agent_id,
+                    Utc::now(),
+                    FailureType::QuoteInvalid,
+                ))
+                .await
+                .unwrap();
+        }
+        for _ in 0..3 {
+            state
+                .attestation_repo
+                .store_result(&stored_failure(
+                    agent_id,
+                    Utc::now() - Duration::days(40),
+                    FailureType::QuoteInvalid,
+                ))
+                .await
+                .unwrap();
+        }
+
+        let mut params = range_params("1h");
+        params.result = Some("failed".into());
+        params.page_size = Some(1);
+        let page = failures_page(state.clone(), params.clone()).await;
+        assert_eq!(page.total_items, 2);
+        assert_eq!(page.total_pages, 2);
+        assert_eq!(page.items.len(), 1);
+
+        let mut params = range_params("90d");
+        params.result = Some("failed".into());
+        let page = failures_page(state, params).await;
+        assert_eq!(page.total_items, 5);
+    }
+
+    #[tokio::test]
+    async fn get_failures_rejects_unknown_result_filter() {
+        let state = test_app_state();
+        let mut params = range_params("1h");
+        params.result = Some("passed".into());
+        let err = get_failures(State(state), Query(params)).await.unwrap_err();
+        match err {
+            AppError::BadRequest(message) => {
+                assert!(
+                    message.contains("'result'"),
+                    "message must name result: {message}"
+                );
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
     }
 }

@@ -1,12 +1,15 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::{Row, SqlitePool};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
+use crate::api::response::PaginatedResponse;
 use crate::error::{AppError, AppResult};
 use crate::models::attestation::{
-    AttestationResult, CorrelatedIncident, FailureType, PipelineResult, TimelineBucket,
+    AttestationFailure, AttestationResult, CorrelatedIncident, FailureResultFilter, FailureType,
+    PipelineResult, TimelineBucket,
 };
+use crate::repository::attestation::FailureFilter;
 use crate::repository::AttestationRepository;
 
 pub struct SqliteAttestationRepository {
@@ -64,6 +67,44 @@ fn row_to_incident(row: &sqlx::sqlite::SqliteRow) -> CorrelatedIncident {
             .parse::<DateTime<Utc>>()
             .expect("valid timestamp"),
     }
+}
+
+/// Shared `WHERE` binds for the failure count and page queries: every
+/// filter value is bound as a parameter, never interpolated (FR-112).
+fn bind_failure_where(builder: &mut QueryBuilder<Sqlite>, filter: &FailureFilter) {
+    builder.push(" AND timestamp >= ");
+    builder.push_bind(filter.start.to_rfc3339());
+    builder.push(" AND timestamp <= ");
+    builder.push_bind(filter.end.to_rfc3339());
+    match filter.result {
+        Some(FailureResultFilter::Failed) => {
+            builder.push(" AND (failure_type IS NULL OR failure_type != 'TIMEOUT')");
+        }
+        Some(FailureResultFilter::TimedOut) => {
+            builder.push(" AND failure_type = 'TIMEOUT'");
+        }
+        None => {}
+    }
+}
+
+fn failure_count_query(filter: &FailureFilter) -> QueryBuilder<Sqlite> {
+    let mut builder =
+        QueryBuilder::new("SELECT COUNT(*) FROM attestation_results WHERE success = 0");
+    bind_failure_where(&mut builder, filter);
+    builder
+}
+
+fn failure_page_query(filter: &FailureFilter) -> QueryBuilder<Sqlite> {
+    let mut builder = QueryBuilder::new(
+        "SELECT id, agent_id, timestamp, success, failure_type, failure_reason, \
+         latency_ms, verifier_id FROM attestation_results WHERE success = 0",
+    );
+    bind_failure_where(&mut builder, filter);
+    builder.push(" ORDER BY timestamp DESC, id ASC LIMIT ");
+    builder.push_bind(filter.served_page_size() as i64);
+    builder.push(" OFFSET ");
+    builder.push_bind(filter.offset() as i64);
+    builder
 }
 
 #[async_trait]
@@ -143,12 +184,33 @@ impl AttestationRepository for SqliteAttestationRepository {
 
     async fn list_failures(
         &self,
+        filter: FailureFilter,
+    ) -> AppResult<PaginatedResponse<AttestationFailure>> {
+        let mut count_builder = failure_count_query(&filter);
+        let total_items: i64 = count_builder
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await?;
+
+        let mut page_builder = failure_page_query(&filter);
+        let rows: Vec<sqlx::sqlite::SqliteRow> = page_builder.build().fetch_all(&self.pool).await?;
+        let items = rows
+            .iter()
+            .map(row_to_attestation_result)
+            .map(|result| AttestationFailure::from(&result))
+            .collect();
+
+        Ok(filter.paginated(items, total_items.max(0) as u64))
+    }
+
+    async fn list_failure_results(
+        &self,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> AppResult<Vec<AttestationResult>> {
         let rows = sqlx::query(
             "SELECT * FROM attestation_results WHERE success = 0 \
-             AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC",
+             AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC, id ASC",
         )
         .bind(start.to_rfc3339())
         .bind(end.to_rfc3339())
@@ -260,9 +322,49 @@ mod tests {
 
         let start = Utc::now() - Duration::hours(1);
         let end = Utc::now() + Duration::hours(1);
-        let failures = repo.list_failures(start, end).await.unwrap();
-        assert_eq!(failures.len(), 2);
-        assert!(!failures[0].success);
+        let page = repo
+            .list_failures(FailureFilter::new(start, end))
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.total_items, 2);
+        assert_eq!(page.total_pages, 1);
+    }
+
+    #[tokio::test]
+    async fn sqlite_list_failures_paginates_with_limit_offset() {
+        let db = test_db().await;
+        let repo = db.attestation_repo();
+        let now = Utc::now();
+        for i in 0..33 {
+            let mut failed = make_result(false);
+            failed.timestamp = now - Duration::minutes(i);
+            repo.store_result(&failed).await.unwrap();
+        }
+        for _ in 0..4 {
+            repo.store_result(&make_timeout_result()).await.unwrap();
+        }
+
+        let start = now - Duration::hours(1);
+        let end = now + Duration::hours(1);
+
+        let mut filter = FailureFilter::new(start, end);
+        filter.result = Some(FailureResultFilter::Failed);
+        let page = repo.list_failures(filter.clone()).await.unwrap();
+        assert_eq!(page.items.len(), 25);
+        assert_eq!(page.total_items, 33);
+        assert_eq!(page.total_pages, 2);
+
+        filter.page = 2;
+        let page = repo.list_failures(filter.clone()).await.unwrap();
+        assert_eq!(page.items.len(), 8);
+        assert_eq!(page.total_items, 33);
+
+        filter.page = 99;
+        let page = repo.list_failures(filter).await.unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.total_items, 33);
+        assert_eq!(page.total_pages, 2);
     }
 
     #[tokio::test]
@@ -381,8 +483,13 @@ mod tests {
 
         let start = Utc::now() - Duration::hours(1);
         let end = Utc::now() + Duration::hours(1);
-        let failures = repo.list_failures(start, end).await.unwrap();
-        assert!(failures.is_empty());
+        let page = repo
+            .list_failures(FailureFilter::new(start, end))
+            .await
+            .unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.total_items, 0);
+        assert_eq!(page.total_pages, 0);
     }
 
     #[tokio::test]

@@ -10,7 +10,10 @@ pub mod sqlite;
 mod repository_tests;
 
 pub use alert::{AlertRepository, InMemoryAlertRepository};
-pub use attestation::{AttestationRepository, FallbackAttestationRepository};
+pub use attestation::{
+    AttestationRepository, FailureFilter, FallbackAttestationRepository,
+    DEFAULT_FAILURES_PAGE_SIZE, MAX_FAILURES_PAGE_SIZE,
+};
 pub use audit::{AuditFilter, AuditRepository, InMemoryAuditRepository};
 pub use cache::{CacheBackend, InMemoryCacheBackend, RedisCacheBackend};
 pub use notification::{InMemoryNotificationRepository, NotificationRepository};

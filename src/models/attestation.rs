@@ -52,6 +52,61 @@ pub struct AttestationResult {
     pub verifier_id: String,
 }
 
+/// Attestation result filter for the failure list (FR-110, FR-112).
+///
+/// Mirrors the `query_counts` split: `Failed` is every unsuccessful
+/// record whose `failure_type` is not `TIMEOUT` (push-mode FAIL state
+/// 101 / pull-mode Failed), while `TimedOut` is only the `TIMEOUT`
+/// records (push-mode TIMEOUT state 103).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureResultFilter {
+    Failed,
+    TimedOut,
+}
+
+impl FailureResultFilter {
+    /// Whether `result` belongs to this filtered category.
+    pub fn matches(self, result: &AttestationResult) -> bool {
+        if result.success {
+            return false;
+        }
+        match self {
+            Self::Failed => result.failure_type != Some(FailureType::Timeout),
+            Self::TimedOut => result.failure_type == Some(FailureType::Timeout),
+        }
+    }
+}
+
+/// A single derived failure record served by the paginated failure
+/// list (FR-025, FR-112).
+///
+/// Carries only derived categorization data (SR-013/SR-014): never raw
+/// TPM quotes, IMA logs, or PoP tokens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttestationFailure {
+    pub agent_id: Uuid,
+    pub failure_type: FailureType,
+    pub severity: FailureSeverity,
+    pub timestamp: DateTime<Utc>,
+    pub detail: String,
+}
+
+impl From<&AttestationResult> for AttestationFailure {
+    fn from(result: &AttestationResult) -> Self {
+        let failure_type = result.failure_type.unwrap_or(FailureType::Unknown);
+        Self {
+            agent_id: result.agent_id,
+            failure_type,
+            severity: failure_type.default_severity(),
+            timestamp: result.timestamp,
+            detail: result
+                .failure_reason
+                .clone()
+                .unwrap_or_else(|| "Attestation failed".into()),
+        }
+    }
+}
+
 /// Verification pipeline stage (FR-030).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -177,6 +232,46 @@ mod tests {
         assert_eq!(json, "\"validate_tpm_quote\"");
         let deserialized: PipelineStage = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized, stage);
+    }
+
+    fn result(success: bool, failure_type: Option<FailureType>) -> AttestationResult {
+        AttestationResult {
+            id: Uuid::new_v4(),
+            agent_id: Uuid::new_v4(),
+            timestamp: Utc::now(),
+            success,
+            failure_type,
+            failure_reason: None,
+            latency_ms: 42,
+            verifier_id: "verifier-1".into(),
+        }
+    }
+
+    #[test]
+    fn failed_filter_matches_non_timeout_failures_only() {
+        assert!(
+            FailureResultFilter::Failed.matches(&result(false, Some(FailureType::QuoteInvalid)))
+        );
+        assert!(FailureResultFilter::Failed.matches(&result(false, None)));
+        assert!(!FailureResultFilter::Failed.matches(&result(false, Some(FailureType::Timeout))));
+        assert!(!FailureResultFilter::Failed.matches(&result(true, None)));
+    }
+
+    #[test]
+    fn timed_out_filter_matches_timeout_failures_only() {
+        assert!(FailureResultFilter::TimedOut.matches(&result(false, Some(FailureType::Timeout))));
+        assert!(!FailureResultFilter::TimedOut.matches(&result(false, Some(FailureType::Unknown))));
+        assert!(!FailureResultFilter::TimedOut.matches(&result(true, None)));
+    }
+
+    #[test]
+    fn attestation_failure_derives_type_severity_and_detail() {
+        let source = result(false, Some(FailureType::Timeout));
+        let failure = AttestationFailure::from(&source);
+        assert_eq!(failure.agent_id, source.agent_id);
+        assert_eq!(failure.failure_type, FailureType::Timeout);
+        assert_eq!(failure.severity, FailureSeverity::Medium);
+        assert_eq!(failure.detail, "Attestation failed");
     }
 
     #[test]
