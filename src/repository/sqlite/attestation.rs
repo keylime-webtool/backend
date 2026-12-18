@@ -351,20 +351,20 @@ mod tests {
         let mut filter = FailureFilter::new(start, end);
         filter.result = Some(FailureResultFilter::Failed);
         let page = repo.list_failures(filter.clone()).await.unwrap();
-        assert_eq!(page.items.len(), 25);
+        assert_eq!(page.items.len(), 5);
         assert_eq!(page.total_items, 33);
-        assert_eq!(page.total_pages, 2);
+        assert_eq!(page.total_pages, 7);
 
         filter.page = 2;
         let page = repo.list_failures(filter.clone()).await.unwrap();
-        assert_eq!(page.items.len(), 8);
+        assert_eq!(page.items.len(), 5);
         assert_eq!(page.total_items, 33);
 
         filter.page = 99;
         let page = repo.list_failures(filter).await.unwrap();
         assert!(page.items.is_empty());
         assert_eq!(page.total_items, 33);
-        assert_eq!(page.total_pages, 2);
+        assert_eq!(page.total_pages, 7);
     }
 
     #[tokio::test]

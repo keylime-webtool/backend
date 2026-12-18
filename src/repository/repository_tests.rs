@@ -1106,36 +1106,36 @@ mod tests {
             .await
             .unwrap();
 
-        // Defaults: page 1 of 25 over the whole filtered set.
+        // Defaults: page 1 of 5 over the whole filtered set (FR-112).
         let page = attestation
             .list_failures(FailureFilter::new(start, end))
             .await
             .unwrap();
         assert_eq!(page.page, 1, "[{label}] default page");
-        assert_eq!(page.page_size, 25, "[{label}] default page_size");
-        assert_eq!(page.items.len(), 25, "[{label}] default items");
+        assert_eq!(page.page_size, 5, "[{label}] default page_size");
+        assert_eq!(page.items.len(), 5, "[{label}] default items");
         assert_eq!(page.total_items, 38, "[{label}] unfiltered total");
-        assert_eq!(page.total_pages, 2, "[{label}] unfiltered pages");
+        assert_eq!(page.total_pages, 8, "[{label}] unfiltered pages");
 
         // Newest first.
         assert!(
-            page.items[0].timestamp >= page.items[24].timestamp,
+            page.items[0].timestamp >= page.items[4].timestamp,
             "[{label}] failures must be newest-first"
         );
 
-        // Second page holds the remainder, no overlap with page 1.
+        // Last page holds the remainder, no overlap with page 1.
         let mut filter = FailureFilter::new(start, end);
-        filter.page = 2;
-        let second = attestation.list_failures(filter.clone()).await.unwrap();
-        assert_eq!(second.items.len(), 13, "[{label}] second page items");
-        assert_eq!(second.total_items, 38, "[{label}] second page total");
+        filter.page = 8;
+        let last = attestation.list_failures(filter.clone()).await.unwrap();
+        assert_eq!(last.items.len(), 3, "[{label}] last page items");
+        assert_eq!(last.total_items, 38, "[{label}] last page total");
 
         // FR-110 result filter composes with pagination + range.
         filter.page = 1;
         filter.result = Some(FailureResultFilter::Failed);
         let failed_page = attestation.list_failures(filter.clone()).await.unwrap();
         assert_eq!(failed_page.total_items, 33, "[{label}] failed total");
-        assert_eq!(failed_page.total_pages, 2, "[{label}] failed pages");
+        assert_eq!(failed_page.total_pages, 7, "[{label}] failed pages");
         assert!(
             failed_page
                 .items
@@ -1161,7 +1161,7 @@ mod tests {
         let beyond = attestation.list_failures(filter.clone()).await.unwrap();
         assert!(beyond.items.is_empty(), "[{label}] beyond-last items");
         assert_eq!(beyond.total_items, 33, "[{label}] beyond-last total");
-        assert_eq!(beyond.total_pages, 2, "[{label}] beyond-last pages");
+        assert_eq!(beyond.total_pages, 7, "[{label}] beyond-last pages");
 
         // Excessive page_size clamps to the cap and reports it served.
         let mut filter = FailureFilter::new(start, end);

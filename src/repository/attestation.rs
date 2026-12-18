@@ -12,8 +12,9 @@ use crate::models::attestation::{
     TimelineBucket,
 };
 
-/// Default page size for the paginated failure list (FR-112).
-pub const DEFAULT_FAILURES_PAGE_SIZE: u64 = 25;
+/// Default page size for the paginated failure list (FR-112), aligned
+/// with the frontend entries-per-page default (FR-111).
+pub const DEFAULT_FAILURES_PAGE_SIZE: u64 = 5;
 
 /// Default maximum page size for the paginated failure list (FR-112).
 /// Deployments may lower or raise it via `FailureFilter::max_page_size`
@@ -514,9 +515,9 @@ mod tests {
         let mut filter = failure_filter(start, end);
         filter.result = Some(FailureResultFilter::Failed);
         let page = repo.list_failures(filter.clone()).await.unwrap();
-        assert_eq!(page.items.len(), 25);
+        assert_eq!(page.items.len(), 5);
         assert_eq!(page.total_items, 33);
-        assert_eq!(page.total_pages, 2);
+        assert_eq!(page.total_pages, 7);
         assert!(page
             .items
             .iter()
@@ -524,14 +525,14 @@ mod tests {
 
         filter.page = 2;
         let page = repo.list_failures(filter.clone()).await.unwrap();
-        assert_eq!(page.items.len(), 8);
+        assert_eq!(page.items.len(), 5);
         assert_eq!(page.total_items, 33);
 
         filter.page = 99;
         let page = repo.list_failures(filter).await.unwrap();
         assert!(page.items.is_empty());
         assert_eq!(page.total_items, 33);
-        assert_eq!(page.total_pages, 2);
+        assert_eq!(page.total_pages, 7);
     }
 
     #[tokio::test]

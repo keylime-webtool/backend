@@ -134,7 +134,7 @@ curl "http://localhost:8080/api/attestations/summary?range=30d" | jq
 curl "http://localhost:8080/api/attestations/timeline?range=24h" | jq
 curl http://localhost:8080/api/attestations | jq
 # Failure list is always paginated (FR-112): ?page= (1-based, default 1),
-# ?page_size= (default 25, capped at 100 or $ATTESTATION_FAILURES_MAX_PAGE_SIZE),
+# ?page_size= (default 5, capped at 100 or $ATTESTATION_FAILURES_MAX_PAGE_SIZE),
 # optional ?result=failed|timed_out composing with ?range=
 curl "http://localhost:8080/api/attestations/failures?page=2&page_size=50&result=failed" | jq
 
