@@ -1167,7 +1167,7 @@ async fn test_mockoon_attestation_failures_categorizes_stored_records() {
 
     // FR-112: data is the paginated wrapper, never a bare list.
     assert_eq!(body["data"]["page"], 1);
-    assert_eq!(body["data"]["page_size"], 25);
+    assert_eq!(body["data"]["page_size"], 5);
     let failures = body["data"]["items"]
         .as_array()
         .expect("data.items must be a list");

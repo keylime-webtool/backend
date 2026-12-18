@@ -455,7 +455,8 @@ pub async fn list_attestations(
 ///
 /// Every successful response is one page inside the standard
 /// `PaginatedResponse` wrapper (FR-112): `page` (1-based, default 1)
-/// and `page_size` (default 25, capped at the configurable maximum,
+/// and `page_size` (default 5, aligned with the FR-111 frontend
+/// entries-per-page default, capped at the configurable maximum,
 /// default 100) select the slice, and the optional `result` filter
 /// (`failed` | `timed_out`, FR-110) composes with the range — totals
 /// always describe the filtered set. There is no unbounded mode.
@@ -1433,22 +1434,34 @@ mod tests {
     // ── FR-112: paginated failure list ──
 
     #[tokio::test]
-    async fn get_failures_defaults_to_first_page_of_25() {
+    async fn get_failures_defaults_to_first_page_of_5() {
         let state = test_app_state();
-        seed_failures(&state, 30, FailureType::QuoteInvalid).await;
+        seed_failures(&state, 500, FailureType::QuoteInvalid).await;
 
         let page = failures_page(state, range_params("24h")).await;
         assert_eq!(page.page, 1);
-        assert_eq!(page.page_size, 25);
-        assert_eq!(page.items.len(), 25);
-        assert_eq!(page.total_items, 30);
-        assert_eq!(page.total_pages, 2);
+        assert_eq!(page.page_size, 5);
+        assert_eq!(page.items.len(), 5);
+        assert_eq!(page.total_items, 500);
+        assert_eq!(page.total_pages, 100);
     }
 
     #[tokio::test]
     async fn get_failures_serves_explicit_page_and_size() {
         let state = test_app_state();
         seed_failures(&state, 30, FailureType::QuoteInvalid).await;
+
+        // Explicit sizes are honoured even when they differ from the
+        // FR-112 default of 5.
+        let mut params = range_params("24h");
+        params.page = Some(1);
+        params.page_size = Some(25);
+        let page = failures_page(state.clone(), params).await;
+        assert_eq!(page.page, 1);
+        assert_eq!(page.page_size, 25);
+        assert_eq!(page.items.len(), 25);
+        assert_eq!(page.total_items, 30);
+        assert_eq!(page.total_pages, 2);
 
         let mut params = range_params("24h");
         params.page = Some(2);
@@ -1547,7 +1560,7 @@ mod tests {
         assert!(page.items.is_empty());
         assert_eq!(page.page, 21);
         assert_eq!(page.total_items, 30);
-        assert_eq!(page.total_pages, 2);
+        assert_eq!(page.total_pages, 6);
     }
 
     #[tokio::test]
@@ -1559,9 +1572,9 @@ mod tests {
         let mut params = range_params("24h");
         params.result = Some("failed".into());
         let page = failures_page(state.clone(), params).await;
-        assert_eq!(page.items.len(), 25);
+        assert_eq!(page.items.len(), 5);
         assert_eq!(page.total_items, 33);
-        assert_eq!(page.total_pages, 2);
+        assert_eq!(page.total_pages, 7);
         assert!(page
             .items
             .iter()
@@ -1571,7 +1584,7 @@ mod tests {
         params.result = Some("timed_out".into());
         let page = failures_page(state.clone(), params.clone()).await;
         assert_eq!(page.total_items, 7);
-        assert_eq!(page.total_pages, 1);
+        assert_eq!(page.total_pages, 2);
         assert!(page
             .items
             .iter()
@@ -1580,7 +1593,7 @@ mod tests {
         params.page = Some(2);
         params.result = Some("failed".into());
         let page = failures_page(state, params).await;
-        assert_eq!(page.items.len(), 8);
+        assert_eq!(page.items.len(), 5);
         assert_eq!(page.total_items, 33);
     }
 

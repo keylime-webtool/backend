@@ -176,7 +176,8 @@ session).
 - **Paginated failure list API (FR-112)** — `GET
   /api/attestations/failures` no longer returns the complete unbounded
   failure list: it accepts `page` (1-based, default 1) and `page_size`
-  (default 25, clamped to the configurable cap — `ATTESTATION_FAILURES_MAX_PAGE_SIZE`,
+  (default 5, aligned with the FR-111 frontend entries-per-page
+  default, clamped to the configurable cap — `ATTESTATION_FAILURES_MAX_PAGE_SIZE`,
   default 100) plus the FR-110 `result=failed|timed_out` filter, all
   composing with the existing `range` filter. `FailureFilter` carries
   range + result + pagination through
