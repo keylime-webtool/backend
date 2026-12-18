@@ -173,7 +173,23 @@ session).
   `list_failures` range contract, and the Mockoon integration test
   cover every changed branch
 
-**Verified end-to-end on 2026-12-15** against a live dev deployment
+- **Paginated failure list API (FR-112)** — `GET
+  /api/attestations/failures` no longer returns the complete unbounded
+  failure list: it accepts `page` (1-based, default 1) and `page_size`
+  (default 25, clamped to the configurable cap — `ATTESTATION_FAILURES_MAX_PAGE_SIZE`,
+  default 100) plus the FR-110 `result=failed|timed_out` filter, all
+  composing with the existing `range` filter. `FailureFilter` carries
+  range + result + pagination through
+  `AttestationRepository::list_failures`, which now returns
+  `PaginatedResponse<AttestationFailure>` (derived records only,
+  SR-013/014); both backends filter before slicing (SQL `COUNT(*)`
+  plus `LIMIT`/`OFFSET`, no fetch-all-then-slice) with deterministic
+  `timestamp DESC, id ASC` ordering. `page`/`page_size` below 1 are
+  rejected with a named 400; pages beyond the last return empty
+  items with correct totals. Handler, repository-contract (both
+  backends), router-level, and Mockoon tests cover the scenarios;
+  `GET /api/attestations` history (FR-024) is unchanged
+- **Verified end-to-end on 2026-12-15** against a live dev deployment
 (SQLite persistence, mock Keylime fleet from `test-data/verifier.json`,
 local Keycloak demo IdP — `quay.io/keycloak/keycloak:26.0`, realm
 `demo`, public client `keylime-dashboard`, user `demo`). No code was

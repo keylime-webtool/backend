@@ -5,10 +5,80 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Timelike, Utc};
 use uuid::Uuid;
 
+use crate::api::response::PaginatedResponse;
 use crate::error::{AppError, AppResult};
 use crate::models::attestation::{
-    AttestationResult, CorrelatedIncident, PipelineResult, TimelineBucket,
+    AttestationFailure, AttestationResult, CorrelatedIncident, FailureResultFilter, PipelineResult,
+    TimelineBucket,
 };
+
+/// Default page size for the paginated failure list (FR-112).
+pub const DEFAULT_FAILURES_PAGE_SIZE: u64 = 25;
+
+/// Default maximum page size for the paginated failure list (FR-112).
+/// Deployments may lower or raise it via `FailureFilter::max_page_size`
+/// (the handler resolves it from `ATTESTATION_FAILURES_MAX_PAGE_SIZE`).
+pub const MAX_FAILURES_PAGE_SIZE: u64 = 100;
+
+/// Filter carried through `AttestationRepository::list_failures`
+/// (FR-112): time range, optional FR-110 result category, and the
+/// requested page. Implementations filter first, then slice exactly
+/// one page, so totals always describe the filtered set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FailureFilter {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub result: Option<FailureResultFilter>,
+    pub page: u64,
+    pub page_size: u64,
+    pub max_page_size: u64,
+}
+
+impl FailureFilter {
+    /// Unfiltered first page with the FR-112 defaults.
+    pub fn new(start: DateTime<Utc>, end: DateTime<Utc>) -> Self {
+        Self {
+            start,
+            end,
+            result: None,
+            page: 1,
+            page_size: DEFAULT_FAILURES_PAGE_SIZE,
+            max_page_size: MAX_FAILURES_PAGE_SIZE,
+        }
+    }
+
+    /// Page actually served (1-based; zero clamps to the first page).
+    pub fn served_page(&self) -> u64 {
+        self.page.max(1)
+    }
+
+    /// Page size actually served: never below 1, never above the cap.
+    pub fn served_page_size(&self) -> u64 {
+        self.page_size.clamp(1, self.max_page_size.max(1))
+    }
+
+    /// Offset of the served page within the filtered set.
+    pub fn offset(&self) -> u64 {
+        (self.served_page() - 1).saturating_mul(self.served_page_size())
+    }
+
+    /// Wrap one served page with pagination metadata computed over the
+    /// filtered set (`total_items` counts every match, not this page).
+    pub fn paginated(
+        &self,
+        items: Vec<AttestationFailure>,
+        total_items: u64,
+    ) -> PaginatedResponse<AttestationFailure> {
+        let page_size = self.served_page_size();
+        PaginatedResponse {
+            items,
+            page: self.served_page(),
+            page_size,
+            total_items,
+            total_pages: total_items.div_ceil(page_size),
+        }
+    }
+}
 
 #[async_trait]
 pub trait AttestationRepository: Send + Sync + 'static {
@@ -22,7 +92,18 @@ pub trait AttestationRepository: Send + Sync + 'static {
         total_timed_out: u64,
     ) -> AppResult<Vec<TimelineBucket>>;
     async fn get_pipeline(&self, agent_id: Uuid) -> AppResult<Vec<PipelineResult>>;
+    /// One page of derived failure records (FR-112). Filtering
+    /// (range + result) applies before slicing, and `page_size` is
+    /// capped at `filter.max_page_size`. Pages beyond the last return
+    /// empty items with correct totals, never an error.
     async fn list_failures(
+        &self,
+        filter: FailureFilter,
+    ) -> AppResult<PaginatedResponse<AttestationFailure>>;
+    /// Stored unsuccessful results for `GET /api/attestations`
+    /// history (FR-024), newest first. The FR-112 failures endpoint
+    /// deliberately does not use this unbounded read.
+    async fn list_failure_results(
         &self,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
@@ -117,6 +198,31 @@ fn in_range(ts: &DateTime<Utc>, start: &DateTime<Utc>, end: &DateTime<Utc>) -> b
     ts >= start && ts <= end
 }
 
+impl FallbackAttestationRepository {
+    /// Stored failures matching range + optional result category,
+    /// newest first with ID as the stable tiebreaker so consecutive
+    /// pages never overlap or skip entries (FR-112).
+    fn failure_results(
+        &self,
+        start: &DateTime<Utc>,
+        end: &DateTime<Utc>,
+        result: Option<FailureResultFilter>,
+    ) -> Vec<AttestationResult> {
+        let results = self.results.read().unwrap();
+        let mut failures: Vec<AttestationResult> = results
+            .iter()
+            .filter(|r| {
+                !r.success
+                    && in_range(&r.timestamp, start, end)
+                    && result.map_or(true, |category| category.matches(r))
+            })
+            .cloned()
+            .collect();
+        failures.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| a.id.cmp(&b.id)));
+        failures
+    }
+}
+
 #[async_trait]
 impl AttestationRepository for FallbackAttestationRepository {
     async fn store_result(&self, result: &AttestationResult) -> AppResult<()> {
@@ -208,15 +314,26 @@ impl AttestationRepository for FallbackAttestationRepository {
 
     async fn list_failures(
         &self,
+        filter: FailureFilter,
+    ) -> AppResult<PaginatedResponse<AttestationFailure>> {
+        let failures = self.failure_results(&filter.start, &filter.end, filter.result);
+        let total_items = failures.len() as u64;
+        let offset = filter.offset() as usize;
+        let items = failures
+            .into_iter()
+            .skip(offset)
+            .take(filter.served_page_size() as usize)
+            .map(|result| AttestationFailure::from(&result))
+            .collect();
+        Ok(filter.paginated(items, total_items))
+    }
+
+    async fn list_failure_results(
+        &self,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> AppResult<Vec<AttestationResult>> {
-        let results = self.results.read().unwrap();
-        Ok(results
-            .iter()
-            .filter(|r| !r.success && in_range(&r.timestamp, &start, &end))
-            .cloned()
-            .collect())
+        Ok(self.failure_results(&start, &end, None))
     }
 
     async fn correlate_incidents(&self) -> AppResult<Vec<CorrelatedIncident>> {
@@ -351,6 +468,10 @@ mod tests {
         assert_eq!(timed_out, 0);
     }
 
+    fn failure_filter(start: DateTime<Utc>, end: DateTime<Utc>) -> FailureFilter {
+        FailureFilter::new(start, end)
+    }
+
     #[tokio::test]
     async fn fallback_store_and_list_failures() {
         let repo = FallbackAttestationRepository::new();
@@ -361,9 +482,103 @@ mod tests {
 
         let start = Utc::now() - Duration::hours(1);
         let end = Utc::now() + Duration::hours(1);
-        let failures = repo.list_failures(start, end).await.unwrap();
-        assert_eq!(failures.len(), 2);
-        assert!(failures.iter().all(|f| !f.success));
+        let page = repo
+            .list_failures(failure_filter(start, end))
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.total_items, 2);
+        assert_eq!(page.total_pages, 1);
+        assert_eq!(page.page, 1);
+        assert_eq!(page.page_size, DEFAULT_FAILURES_PAGE_SIZE);
+    }
+
+    #[tokio::test]
+    async fn fallback_list_failures_paginates_and_filters_by_result() {
+        let repo = FallbackAttestationRepository::new();
+        let now = Utc::now();
+        for i in 0..33 {
+            let mut failed = make_result(false);
+            failed.timestamp = now - Duration::minutes(i);
+            repo.store_result(&failed).await.unwrap();
+        }
+        for _ in 0..5 {
+            let mut timeout = make_timeout_result();
+            timeout.timestamp = now;
+            repo.store_result(&timeout).await.unwrap();
+        }
+
+        let start = now - Duration::hours(1);
+        let end = now + Duration::hours(1);
+
+        let mut filter = failure_filter(start, end);
+        filter.result = Some(FailureResultFilter::Failed);
+        let page = repo.list_failures(filter.clone()).await.unwrap();
+        assert_eq!(page.items.len(), 25);
+        assert_eq!(page.total_items, 33);
+        assert_eq!(page.total_pages, 2);
+        assert!(page
+            .items
+            .iter()
+            .all(|f| f.failure_type != FailureType::Timeout));
+
+        filter.page = 2;
+        let page = repo.list_failures(filter.clone()).await.unwrap();
+        assert_eq!(page.items.len(), 8);
+        assert_eq!(page.total_items, 33);
+
+        filter.page = 99;
+        let page = repo.list_failures(filter).await.unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.total_items, 33);
+        assert_eq!(page.total_pages, 2);
+    }
+
+    #[tokio::test]
+    async fn fallback_list_failures_clamps_page_size_to_cap() {
+        let repo = FallbackAttestationRepository::new();
+        for _ in 0..15 {
+            repo.store_result(&make_result(false)).await.unwrap();
+        }
+        let start = Utc::now() - Duration::hours(1);
+        let end = Utc::now() + Duration::hours(1);
+
+        let mut filter = failure_filter(start, end);
+        filter.page_size = 5_000;
+        filter.max_page_size = 10;
+        let page = repo.list_failures(filter).await.unwrap();
+        assert_eq!(page.page_size, 10);
+        assert_eq!(page.items.len(), 10);
+        assert_eq!(page.total_items, 15);
+        assert_eq!(page.total_pages, 2);
+    }
+
+    #[tokio::test]
+    async fn fallback_list_failures_ordering_is_stable_across_pages() {
+        let repo = FallbackAttestationRepository::new();
+        let timestamp = Utc::now();
+        let mut ids = Vec::new();
+        for _ in 0..6 {
+            let mut failed = make_result(false);
+            failed.timestamp = timestamp;
+            ids.push((failed.id, failed.agent_id));
+            repo.store_result(&failed).await.unwrap();
+        }
+        ids.sort();
+
+        let start = timestamp - Duration::hours(1);
+        let end = timestamp + Duration::hours(1);
+        let mut seen = Vec::new();
+        for page_number in 1..=3 {
+            let mut filter = failure_filter(start, end);
+            filter.page = page_number;
+            filter.page_size = 2;
+            let page = repo.list_failures(filter).await.unwrap();
+            assert_eq!(page.items.len(), 2);
+            seen.extend(page.items.iter().map(|f| f.agent_id));
+        }
+        let expected: Vec<Uuid> = ids.iter().map(|(_, agent_id)| *agent_id).collect();
+        assert_eq!(seen, expected, "same-timestamp rows must order by ID");
     }
 
     #[tokio::test]

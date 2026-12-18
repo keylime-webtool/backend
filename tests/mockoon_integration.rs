@@ -1165,7 +1165,12 @@ async fn test_mockoon_attestation_failures_categorizes_stored_records() {
     .unwrap();
     assert!(body["success"].as_bool().unwrap());
 
-    let failures = body["data"].as_array().expect("data must be a list");
+    // FR-112: data is the paginated wrapper, never a bare list.
+    assert_eq!(body["data"]["page"], 1);
+    assert_eq!(body["data"]["page_size"], 25);
+    let failures = body["data"]["items"]
+        .as_array()
+        .expect("data.items must be a list");
     assert!(!failures.is_empty(), "mock fleet has failing agents");
 
     for entry in failures {
