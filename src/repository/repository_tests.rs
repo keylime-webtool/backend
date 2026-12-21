@@ -14,7 +14,7 @@ mod tests {
     use crate::models::policy::{ApprovalStatus, Policy, PolicyChange, PolicyKind};
     use crate::repository::sqlite::{insert_alert, test_db};
     use crate::repository::{
-        AlertRepository, AttestationRepository, AuditRepository, FailureFilter,
+        AlertFilter, AlertRepository, AttestationRepository, AuditRepository, FailureFilter,
         NotificationRepository, Repositories,
     };
 
@@ -60,7 +60,7 @@ mod tests {
     async fn in_memory_factory_creates_working_repos() {
         let repos = Repositories::in_memory();
 
-        let alerts = repos.alert.list(None, None, true).await;
+        let alerts = repos.alert.list_all(None, None, true).await;
         assert!(
             !alerts.is_empty(),
             "in-memory alert repo should have seed data"
@@ -90,7 +90,7 @@ mod tests {
         let db = test_db().await;
         let repos = db.repositories();
 
-        let alerts = repos.alert.list(None, None, true).await;
+        let alerts = repos.alert.list_all(None, None, true).await;
         assert!(alerts.is_empty(), "sqlite alert repo starts empty");
 
         let summary = repos.alert.summary(true).await;
@@ -506,17 +506,17 @@ mod tests {
         expected_new: usize,
         label: &str,
     ) {
-        let all = alert.list(None, None, true).await;
+        let all = alert.list_all(None, None, true).await;
         assert_eq!(all.len(), expected_total, "[{label}] total alert count");
 
-        let critical = alert.list(Some("critical"), None, true).await;
+        let critical = alert.list_all(Some("critical"), None, true).await;
         assert_eq!(
             critical.len(),
             expected_critical,
             "[{label}] critical count"
         );
 
-        let new = alert.list(None, Some("new"), true).await;
+        let new = alert.list_all(None, Some("new"), true).await;
         assert_eq!(new.len(), expected_new, "[{label}] new count");
 
         let known_id = Uuid::parse_str(SEED_IDS[0]).unwrap();
@@ -591,6 +591,193 @@ mod tests {
         .unwrap();
         let repos = db.repositories();
         assert_alert_query_contract(&repos.alert, 6, 2, 2, "sqlite").await;
+    }
+
+    // ──────────────────────────────────────────────
+    // 7b. Behavioral equivalence: alert pagination (FR-118)
+    // ──────────────────────────────────────────────
+
+    const PAGINATED_ALERT_IDS: [&str; 12] = [
+        "d0000000-0000-4000-8000-000000000001",
+        "d0000000-0000-4000-8000-000000000002",
+        "d0000000-0000-4000-8000-000000000003",
+        "d0000000-0000-4000-8000-000000000004",
+        "d0000000-0000-4000-8000-000000000005",
+        "d0000000-0000-4000-8000-000000000006",
+        "d0000000-0000-4000-8000-000000000007",
+        "d0000000-0000-4000-8000-000000000008",
+        "d0000000-0000-4000-8000-000000000009",
+        "d0000000-0000-4000-8000-00000000000a",
+        "d0000000-0000-4000-8000-00000000000b",
+        "d0000000-0000-4000-8000-00000000000c",
+    ];
+
+    fn make_paginated_alert(id: &str, minutes_ago: i64, base: chrono::DateTime<Utc>) -> Alert {
+        let index = id
+            .rsplit('-')
+            .next()
+            .and_then(|last| u32::from_str_radix(last, 16).ok())
+            .unwrap_or_default();
+        Alert {
+            id: Uuid::parse_str(id).unwrap(),
+            alert_type: if index % 2 == 0 {
+                AlertType::CertExpiry
+            } else {
+                AlertType::AttestationFailure
+            },
+            severity: match index % 3 {
+                0 => AlertSeverity::Critical,
+                1 => AlertSeverity::Warning,
+                _ => AlertSeverity::Info,
+            },
+            description: "pagination equivalence alert".into(),
+            affected_agents: vec!["agent-1".into()],
+            state: if index >= 11 {
+                AlertState::Resolved
+            } else {
+                AlertState::New
+            },
+            created_timestamp: base - Duration::minutes(minutes_ago),
+            acknowledged_timestamp: None,
+            assigned_to: None,
+            investigation_notes: None,
+            root_cause: None,
+            resolution: None,
+            auto_resolved: false,
+            escalation_count: 0,
+            sla_window: None,
+            source: "test".into(),
+            external_ticket_id: None,
+            mock: false,
+        }
+    }
+
+    /// Seed the 12 non-mock alerts both backends paginate over. A
+    /// single base time keeps alerts 5 and 6 on the same timestamp so
+    /// the `id` ascending tie-break is exercised (FR-118
+    /// deterministic ordering).
+    async fn seed_paginated_alerts(alert: &Arc<dyn AlertRepository>) {
+        let base = Utc::now();
+        for (position, id) in PAGINATED_ALERT_IDS.iter().enumerate() {
+            let minutes_ago = if position == 5 { 4 } else { position as i64 };
+            alert
+                .create(&make_paginated_alert(id, minutes_ago, base))
+                .await
+                .unwrap();
+        }
+    }
+
+    fn item_ids(page: &crate::api::response::PaginatedResponse<Alert>) -> Vec<String> {
+        page.items.iter().map(|a| a.id.to_string()).collect()
+    }
+
+    async fn assert_alert_pagination_contract(alert: &Arc<dyn AlertRepository>, label: &str) {
+        seed_paginated_alerts(alert).await;
+
+        // Defaults: page 1 of 5, newest first with the id tie-break
+        // (alert 6 shares alert 5's timestamp and sorts after it).
+        let page = alert.list(AlertFilter::new(false)).await.unwrap();
+        assert_eq!(page.page, 1, "[{label}] default page");
+        assert_eq!(page.page_size, 5, "[{label}] default page_size");
+        assert_eq!(page.total_items, 12, "[{label}] default total");
+        assert_eq!(page.total_pages, 3, "[{label}] default pages");
+        assert_eq!(
+            item_ids(&page),
+            PAGINATED_ALERT_IDS[0..5],
+            "[{label}] page 1 must be newest-first"
+        );
+
+        // Last page holds the remainder, no overlap with page 1.
+        let mut filter = AlertFilter::new(false);
+        filter.page = 3;
+        let last = alert.list(filter).await.unwrap();
+        assert_eq!(
+            item_ids(&last),
+            PAGINATED_ALERT_IDS[10..12],
+            "[{label}] page 3 items"
+        );
+
+        // Page beyond the last: empty items, correct totals, no error.
+        let mut filter = AlertFilter::new(false);
+        filter.page = 99;
+        let beyond = alert.list(filter).await.unwrap();
+        assert!(beyond.items.is_empty(), "[{label}] beyond-last items");
+        assert_eq!(beyond.total_items, 12, "[{label}] beyond-last total");
+        assert_eq!(beyond.total_pages, 3, "[{label}] beyond-last pages");
+
+        // Severity filter composes with pagination (FR-118).
+        let mut filter = AlertFilter::new(false);
+        filter.severity = Some("critical".into());
+        filter.page_size = 10;
+        filter.max_page_size = 10;
+        let critical = alert.list(filter).await.unwrap();
+        assert_eq!(critical.total_items, 4, "[{label}] critical total");
+        assert!(
+            critical
+                .items
+                .iter()
+                .all(|a| a.severity == AlertSeverity::Critical),
+            "[{label}] critical filter must only return critical alerts"
+        );
+        assert_eq!(
+            item_ids(&critical),
+            vec![
+                PAGINATED_ALERT_IDS[2].to_string(),
+                PAGINATED_ALERT_IDS[5].to_string(),
+                PAGINATED_ALERT_IDS[8].to_string(),
+                PAGINATED_ALERT_IDS[11].to_string(),
+            ],
+            "[{label}] critical page order"
+        );
+
+        // Type filter composes with pagination (FR-118).
+        let mut filter = AlertFilter::new(false);
+        filter.alert_type = Some("cert_expiry".into());
+        filter.page_size = 10;
+        filter.max_page_size = 10;
+        let cert_expiry = alert.list(filter).await.unwrap();
+        assert_eq!(cert_expiry.total_items, 6, "[{label}] cert_expiry total");
+        assert!(
+            cert_expiry
+                .items
+                .iter()
+                .all(|a| a.alert_type == AlertType::CertExpiry),
+            "[{label}] type filter must only return matching alerts"
+        );
+
+        // State filter composes with pagination (FR-118).
+        let mut filter = AlertFilter::new(false);
+        filter.state = Some("new".into());
+        let new_page = alert.list(filter).await.unwrap();
+        assert_eq!(new_page.total_items, 10, "[{label}] new total");
+        assert_eq!(new_page.total_pages, 2, "[{label}] new pages");
+
+        // Unknown filter values yield an empty result, not an error.
+        let mut filter = AlertFilter::new(false);
+        filter.severity = Some("no_such_severity".into());
+        let unknown = alert.list(filter).await.unwrap();
+        assert_eq!(unknown.total_items, 0, "[{label}] unknown severity total");
+
+        // Excessive page_size clamps to the cap and reports it served.
+        let mut filter = AlertFilter::new(false);
+        filter.page_size = 5_000;
+        let clamped = alert.list(filter).await.unwrap();
+        assert_eq!(clamped.page_size, 100, "[{label}] clamped page_size");
+        assert_eq!(clamped.items.len(), 12, "[{label}] clamped items");
+        assert_eq!(clamped.total_pages, 1, "[{label}] clamped pages");
+    }
+
+    #[tokio::test]
+    async fn alert_pagination_equivalence_in_memory() {
+        let repos = Repositories::in_memory();
+        assert_alert_pagination_contract(&repos.alert, "in-memory").await;
+    }
+
+    #[tokio::test]
+    async fn alert_pagination_equivalence_sqlite() {
+        let db = test_db().await;
+        let repos = db.repositories();
+        assert_alert_pagination_contract(&repos.alert, "sqlite").await;
     }
 
     // ──────────────────────────────────────────────
@@ -1354,7 +1541,7 @@ mod tests {
         assert_eq!(fetched.source, "keylime-notification");
         assert_eq!(fetched.state, AlertState::New);
 
-        let new_alerts = alert.list(None, Some("new"), true).await;
+        let new_alerts = alert.list_all(None, Some("new"), true).await;
         assert!(
             new_alerts.iter().any(|a| a.id == created.id),
             "[{label}] created alert should appear in list"

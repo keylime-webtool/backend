@@ -1,9 +1,12 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::{AssertSqlSafe, Row, SqlitePool};
+use sqlx::{AssertSqlSafe, QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
+use crate::api::response::PaginatedResponse;
+use crate::error::AppResult;
 use crate::models::alert::{seed_alerts, Alert, AlertSummary};
+use crate::repository::alert::AlertFilter;
 use crate::repository::AlertRepository;
 
 pub struct SqliteAlertRepository {
@@ -59,9 +62,59 @@ fn row_to_alert(row: &sqlx::sqlite::SqliteRow) -> Alert {
     }
 }
 
+/// Shared `WHERE` binds for the alert count and page queries: every
+/// filter value is bound as a parameter, never interpolated (FR-118).
+fn bind_alert_where(builder: &mut QueryBuilder<Sqlite>, filter: &AlertFilter) {
+    if !filter.include_mock {
+        builder.push(" AND mock = 0");
+    }
+    if let Some(severity) = &filter.severity {
+        builder.push(" AND severity = ");
+        builder.push_bind(severity.clone());
+    }
+    if let Some(state) = &filter.state {
+        builder.push(" AND state = ");
+        builder.push_bind(state.clone());
+    }
+    if let Some(alert_type) = &filter.alert_type {
+        builder.push(" AND alert_type = ");
+        builder.push_bind(alert_type.clone());
+    }
+}
+
+fn alert_count_query(filter: &AlertFilter) -> QueryBuilder<Sqlite> {
+    let mut builder = QueryBuilder::new("SELECT COUNT(*) FROM alerts WHERE 1=1");
+    bind_alert_where(&mut builder, filter);
+    builder
+}
+
+fn alert_page_query(filter: &AlertFilter) -> QueryBuilder<Sqlite> {
+    let mut builder = QueryBuilder::new("SELECT * FROM alerts WHERE 1=1");
+    bind_alert_where(&mut builder, filter);
+    builder.push(" ORDER BY created_timestamp DESC, id ASC LIMIT ");
+    builder.push_bind(filter.served_page_size() as i64);
+    builder.push(" OFFSET ");
+    builder.push_bind(filter.offset() as i64);
+    builder
+}
+
 #[async_trait]
 impl AlertRepository for SqliteAlertRepository {
-    async fn list(
+    async fn list(&self, filter: AlertFilter) -> AppResult<PaginatedResponse<Alert>> {
+        let mut count_builder = alert_count_query(&filter);
+        let total_items: i64 = count_builder
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await?;
+
+        let mut page_builder = alert_page_query(&filter);
+        let rows = page_builder.build().fetch_all(&self.pool).await?;
+        let items = rows.iter().map(row_to_alert).collect();
+
+        Ok(filter.paginated(items, total_items.max(0) as u64))
+    }
+
+    async fn list_all(
         &self,
         severity: Option<&str>,
         state: Option<&str>,
@@ -403,6 +456,17 @@ mod tests {
         }
     }
 
+    fn make_dated_alert(
+        id: &str,
+        created_timestamp: chrono::DateTime<Utc>,
+        alert_type: AlertType,
+    ) -> Alert {
+        let mut alert = make_alert(id, AlertSeverity::Critical, AlertState::New);
+        alert.alert_type = alert_type;
+        alert.created_timestamp = created_timestamp;
+        alert
+    }
+
     async fn seeded_repo() -> (Arc<dyn AlertRepository>, Uuid, Uuid, Uuid) {
         let db = test_db().await;
         let repo = db.alert_repo();
@@ -448,22 +512,133 @@ mod tests {
     #[tokio::test]
     async fn sqlite_list_all() {
         let (repo, _, _, _) = seeded_repo().await;
-        let all = repo.list(None, None, true).await;
+        let all = repo.list_all(None, None, true).await;
         assert_eq!(all.len(), 3);
     }
 
     #[tokio::test]
     async fn sqlite_filter_by_severity() {
         let (repo, _, _, _) = seeded_repo().await;
-        let critical = repo.list(Some("critical"), None, true).await;
+        let critical = repo.list_all(Some("critical"), None, true).await;
         assert_eq!(critical.len(), 1);
     }
 
     #[tokio::test]
     async fn sqlite_filter_by_state() {
         let (repo, _, _, _) = seeded_repo().await;
-        let new = repo.list(None, Some("new"), true).await;
+        let new = repo.list_all(None, Some("new"), true).await;
         assert_eq!(new.len(), 1);
+    }
+
+    async fn seed_dated_alerts(repo: &Arc<dyn AlertRepository>, now: chrono::DateTime<Utc>) {
+        for i in 0..7 {
+            let alert = make_dated_alert(
+                &format!("e0000000-0000-4000-8000-00000000000{}", i + 1),
+                now - chrono::Duration::minutes(i),
+                if i % 2 == 0 {
+                    AlertType::AttestationFailure
+                } else {
+                    AlertType::CertExpiry
+                },
+            );
+            repo.create(&alert).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_list_paginates_with_limit_offset() {
+        let db = test_db().await;
+        let repo: Arc<dyn AlertRepository> = Arc::new(db.alert_repo());
+        let now = Utc::now();
+        seed_dated_alerts(&repo, now).await;
+
+        let first = repo.list(AlertFilter::new(true)).await.unwrap();
+        assert_eq!(first.page, 1);
+        assert_eq!(first.page_size, 5);
+        assert_eq!(first.items.len(), 5);
+        assert_eq!(first.total_items, 7);
+        assert_eq!(first.total_pages, 2);
+
+        let mut filter = AlertFilter::new(true);
+        filter.page = 2;
+        let second = repo.list(filter).await.unwrap();
+        assert_eq!(second.items.len(), 2);
+        assert_eq!(second.total_items, 7);
+
+        let mut filter = AlertFilter::new(true);
+        filter.page = 99;
+        let beyond = repo.list(filter).await.unwrap();
+        assert!(beyond.items.is_empty());
+        assert_eq!(beyond.total_items, 7);
+        assert_eq!(beyond.total_pages, 2);
+    }
+
+    #[tokio::test]
+    async fn sqlite_list_orders_newest_first_with_id_tiebreak() {
+        let db = test_db().await;
+        let repo: Arc<dyn AlertRepository> = Arc::new(db.alert_repo());
+        let timestamp = Utc::now();
+        for (suffix, minutes_ago) in [("0a", 5), ("0b", 5), ("0c", 1)] {
+            let alert = make_dated_alert(
+                &format!("e0000000-0000-4000-8000-0000000000{suffix}"),
+                timestamp - chrono::Duration::minutes(minutes_ago),
+                AlertType::AttestationFailure,
+            );
+            repo.create(&alert).await.unwrap();
+        }
+
+        let mut filter = AlertFilter::new(true);
+        filter.page_size = 10;
+        filter.max_page_size = 10;
+        let page = repo.list(filter).await.unwrap();
+
+        let ids: Vec<String> = page.items.iter().map(|a| a.id.to_string()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "e0000000-0000-4000-8000-00000000000c",
+                "e0000000-0000-4000-8000-00000000000a",
+                "e0000000-0000-4000-8000-00000000000b",
+            ],
+            "same-timestamp rows must order by id ascending (FR-118)"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_list_filters_by_type() {
+        let db = test_db().await;
+        let repo: Arc<dyn AlertRepository> = Arc::new(db.alert_repo());
+        seed_dated_alerts(&repo, Utc::now()).await;
+
+        let mut filter = AlertFilter::new(true);
+        filter.alert_type = Some("cert_expiry".into());
+        filter.page_size = 10;
+        filter.max_page_size = 10;
+        let page = repo.list(filter).await.unwrap();
+        assert_eq!(page.total_items, 3);
+        assert!(page
+            .items
+            .iter()
+            .all(|a| a.alert_type == AlertType::CertExpiry));
+
+        let mut filter = AlertFilter::new(true);
+        filter.alert_type = Some("no_such_type".into());
+        let page = repo.list(filter).await.unwrap();
+        assert_eq!(page.total_items, 0, "unknown type yields empty, not error");
+    }
+
+    #[tokio::test]
+    async fn sqlite_list_clamps_page_size_to_cap() {
+        let db = test_db().await;
+        let repo: Arc<dyn AlertRepository> = Arc::new(db.alert_repo());
+        seed_dated_alerts(&repo, Utc::now()).await;
+
+        let mut filter = AlertFilter::new(true);
+        filter.page_size = 5_000;
+        let page = repo.list(filter).await.unwrap();
+        assert_eq!(page.page_size, 100);
+        assert_eq!(page.items.len(), 7);
+        assert_eq!(page.total_pages, 1);
     }
 
     #[tokio::test]

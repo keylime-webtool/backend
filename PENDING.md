@@ -191,6 +191,31 @@ session).
   items with correct totals. Handler, repository-contract (both
   backends), router-level, and Mockoon tests cover the scenarios;
   `GET /api/attestations` history (FR-024) is unchanged
+- **Paginated alert list API (FR-118)** — `GET /api/alerts` no longer
+  fetches the full filtered list and slices in memory: it accepts
+  `page` (1-based, default 1) and `page_size` (default 5, aligned
+  with the FR-111/FR-117 frontend entries-per-page default, clamped
+  to the configurable cap — `ALERTS_MAX_PAGE_SIZE`, default 100)
+  composing with the severity, `type`, and state filters (all
+  loose-string: unknown values yield an empty result set, not an
+  error). `AlertFilter` carries the filters + pagination through
+  `AlertRepository::list`, which now returns
+  `PaginatedResponse<Alert>`; both backends filter before slicing
+  (SQL `COUNT(*)` plus `LIMIT`/`OFFSET` with bind parameters, no
+  fetch-all-then-slice) with deterministic `created_timestamp DESC,
+  id ASC` ordering so page boundaries are stable. `page`/`page_size`
+  below 1 are rejected with a named 400; pages beyond the last return
+  empty items with correct totals; there is no unbounded HTTP mode.
+  The previously silently-ignored `per_page` query parameter is now a
+  deprecated alias for `page_size` (the deployed frontend still sends
+  it; an explicit `page_size` wins — drop the alias once the frontend
+  migrates). The internal unbounded read lives on as
+  `AlertRepository::list_all` (mirroring `list_failure_results`),
+  reserved for background consumers (metrics collector, health
+  monitor, alert generators) and MUST NOT back an HTTP handler.
+  Handler, repository-contract (in-memory/SQLite pagination
+  equivalence), and router-level `fr118_*` tests cover the scenarios;
+  `list_notifications` (FR-009/096) and `get_summary` are unchanged
 - **Service-down alerting (FR-046/049/115)** — a background
   health-monitor task (`src/tasks/health.rs`) probes the Verifier and
   Registrar independently (`probe_verifier()`/`probe_registrar()`,

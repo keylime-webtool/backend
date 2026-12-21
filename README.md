@@ -216,9 +216,15 @@ curl -s http://localhost:8080/metrics | head
 #   http://localhost:8080/api/agents/d432fbb3-d2f1-4a97-9ef7-75bd81c00000/actions/delete-registration | jq
 
 # Alerts (list/read is available to everyone incl. anonymous viewers;
-# lifecycle actions are Operator+ and need the bearer token)
+# lifecycle actions are Operator+ and need the bearer token).
+# Paginated (FR-118): ?page= (1-based, default 1) and ?page_size=
+# (default 5, capped at 100 or $ALERTS_MAX_PAGE_SIZE), composing with
+# the severity/type/state filters; `per_page` is a deprecated alias
+# for `page_size` kept until the frontend migrates.
 curl http://localhost:8080/api/alerts | jq
+curl "http://localhost:8080/api/alerts?page=2&page_size=10" | jq
 curl "http://localhost:8080/api/alerts?severity=critical" | jq
+curl "http://localhost:8080/api/alerts?type=cert_expiry&state=new&page_size=25" | jq
 curl http://localhost:8080/api/alerts/summary | jq
 curl http://localhost:8080/api/alerts/a0000001-0000-4000-8000-000000000001 | jq
 # curl -X POST -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/alerts/a0000001-0000-4000-8000-000000000001/acknowledge | jq

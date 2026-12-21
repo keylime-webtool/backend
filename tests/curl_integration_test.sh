@@ -759,7 +759,7 @@ if [ "$NO_MOCKS" = false ]; then
 
     run_test "  record severity mapped (critical)" \
         "/api/alerts/notifications?severity=critical" ".data.total_items" "1"
-    run_test "  attestation_failure alert generated" "/api/alerts" \
+    run_test "  attestation_failure alert generated" "/api/alerts?page_size=50" \
         '[.data.items[] | select(.source == "keylime-notification" and .type == "attestation_failure")] | length' "1"
 
     # Replaying the same envelope is a no-op: FR-096 dedup on
@@ -788,7 +788,7 @@ if [ "$NO_MOCKS" = false ]; then
         red "FAIL (expected 2 records, got '${NOTIF_COUNT}')"
         FAILED=$((FAILED + 1))
     fi
-    run_test "  agent_unresponsive alert generated" "/api/alerts" \
+    run_test "  agent_unresponsive alert generated" "/api/alerts?page_size=50" \
         '[.data.items[] | select(.source == "keylime-notification" and .type == "agent_unresponsive")] | length' "1"
 
     # Mark-read lifecycle (FR-009): Operator+ and 404 on unknown ids.

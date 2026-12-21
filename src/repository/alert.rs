@@ -4,11 +4,123 @@ use async_trait::async_trait;
 use chrono::Utc;
 use uuid::Uuid;
 
+use crate::api::response::PaginatedResponse;
+use crate::error::AppResult;
 use crate::models::alert::{seed_alerts, Alert, AlertSeverity, AlertState, AlertSummary};
+
+/// Default page size for the paginated alert list (FR-118), aligned
+/// with the FR-111/FR-117 frontend entries-per-page default.
+pub const DEFAULT_ALERTS_PAGE_SIZE: u64 = 5;
+
+/// Default maximum page size for the paginated alert list (FR-118).
+/// Deployments may lower or raise it via `AlertFilter::max_page_size`
+/// (the handler resolves it from `ALERTS_MAX_PAGE_SIZE`).
+pub const MAX_ALERTS_PAGE_SIZE: u64 = 100;
+
+/// Filter carried through `AlertRepository::list` (FR-118): optional
+/// severity/type/state filters, the `include_mock` flag, and the
+/// requested page. Filter values are loose strings — an unknown value
+/// yields an empty result set, not an error. Implementations filter
+/// first, then slice exactly one page, so totals always describe the
+/// filtered set. Ordering is deterministic — `created_timestamp`
+/// descending with `id` ascending as the tie-break — so page
+/// boundaries are stable.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlertFilter {
+    pub severity: Option<String>,
+    pub state: Option<String>,
+    pub alert_type: Option<String>,
+    pub include_mock: bool,
+    pub page: u64,
+    pub page_size: u64,
+    pub max_page_size: u64,
+}
+
+impl AlertFilter {
+    /// Unfiltered first page with the FR-118 defaults.
+    pub fn new(include_mock: bool) -> Self {
+        Self {
+            severity: None,
+            state: None,
+            alert_type: None,
+            include_mock,
+            page: 1,
+            page_size: DEFAULT_ALERTS_PAGE_SIZE,
+            max_page_size: MAX_ALERTS_PAGE_SIZE,
+        }
+    }
+
+    /// Page actually served (1-based; zero clamps to the first page).
+    pub fn served_page(&self) -> u64 {
+        self.page.max(1)
+    }
+
+    /// Page size actually served: never below 1, never above the cap.
+    pub fn served_page_size(&self) -> u64 {
+        self.page_size.clamp(1, self.max_page_size.max(1))
+    }
+
+    /// Offset of the served page within the filtered set.
+    pub fn offset(&self) -> u64 {
+        (self.served_page() - 1).saturating_mul(self.served_page_size())
+    }
+
+    /// Wrap one served page with pagination metadata computed over the
+    /// filtered set (`total_items` counts every match, not this page).
+    pub fn paginated(&self, items: Vec<Alert>, total_items: u64) -> PaginatedResponse<Alert> {
+        let page_size = self.served_page_size();
+        PaginatedResponse {
+            items,
+            page: self.served_page(),
+            page_size,
+            total_items,
+            total_pages: total_items.div_ceil(page_size),
+        }
+    }
+}
+
+/// Loose-string match against a serde-serialized enum label: unknown
+/// filter values simply match nothing (empty result, not an error),
+/// keeping severity/type/state behavior consistent (FR-118).
+fn enum_label_matches(value: &impl serde::Serialize, filter: &str) -> bool {
+    serde_json::to_string(value)
+        .map(|json| json.trim_matches('"') == filter)
+        .unwrap_or(false)
+}
+
+/// Shared predicate for the in-memory backend: mock visibility plus
+/// the three loose-string filters.
+fn alert_matches(
+    alert: &Alert,
+    severity: Option<&str>,
+    state: Option<&str>,
+    alert_type: Option<&str>,
+    include_mock: bool,
+) -> bool {
+    if !include_mock && alert.mock {
+        return false;
+    }
+    severity.map_or(true, |sev| enum_label_matches(&alert.severity, sev))
+        && state.map_or(true, |st| enum_label_matches(&alert.state, st))
+        && alert_type.map_or(true, |ty| enum_label_matches(&alert.alert_type, ty))
+}
 
 #[async_trait]
 pub trait AlertRepository: Send + Sync + 'static {
-    async fn list(
+    /// One page of alerts (FR-118). Filtering (severity/type/state)
+    /// applies before slicing, `page_size` is capped at
+    /// `filter.max_page_size`, and ordering is newest-first
+    /// (`created_timestamp` descending, `id` ascending tie-break).
+    /// Pages beyond the last return empty items with correct totals,
+    /// never an error.
+    async fn list(&self, filter: AlertFilter) -> AppResult<PaginatedResponse<Alert>>;
+    /// Repository-internal unbounded read filtered by severity/state.
+    /// Retained for background consumers (the metrics collector, the
+    /// health monitor, alert generators) that must scan every alert.
+    /// It MUST NOT back an HTTP handler: `GET /api/alerts` exposes no
+    /// unbounded mode (FR-118; mirrors
+    /// `AttestationRepository::list_failure_results`).
+    async fn list_all(
         &self,
         severity: Option<&str>,
         state: Option<&str>,
@@ -78,7 +190,39 @@ fn resolve_alert(
 
 #[async_trait]
 impl AlertRepository for InMemoryAlertRepository {
-    async fn list(
+    async fn list(&self, filter: AlertFilter) -> AppResult<PaginatedResponse<Alert>> {
+        let alerts = self.alerts.read().unwrap();
+        let mut matched: Vec<Alert> = alerts
+            .iter()
+            .filter(|a| {
+                alert_matches(
+                    a,
+                    filter.severity.as_deref(),
+                    filter.state.as_deref(),
+                    filter.alert_type.as_deref(),
+                    filter.include_mock,
+                )
+            })
+            .cloned()
+            .collect();
+        // Deterministic newest-first ordering so page boundaries are
+        // stable across requests (FR-118).
+        matched.sort_by(|a, b| {
+            b.created_timestamp
+                .cmp(&a.created_timestamp)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let total_items = matched.len() as u64;
+        let items = matched
+            .into_iter()
+            .skip(filter.offset() as usize)
+            .take(filter.served_page_size() as usize)
+            .collect();
+        Ok(filter.paginated(items, total_items))
+    }
+
+    async fn list_all(
         &self,
         severity: Option<&str>,
         state: Option<&str>,
@@ -87,26 +231,7 @@ impl AlertRepository for InMemoryAlertRepository {
         let alerts = self.alerts.read().unwrap();
         alerts
             .iter()
-            .filter(|a| {
-                if !include_mock && a.mock {
-                    return false;
-                }
-                if let Some(sev) = severity {
-                    let a_sev = serde_json::to_string(&a.severity).unwrap_or_default();
-                    let a_sev = a_sev.trim_matches('"');
-                    if a_sev != sev {
-                        return false;
-                    }
-                }
-                if let Some(st) = state {
-                    let a_st = serde_json::to_string(&a.state).unwrap_or_default();
-                    let a_st = a_st.trim_matches('"');
-                    if a_st != st {
-                        return false;
-                    }
-                }
-                true
-            })
+            .filter(|a| alert_matches(a, severity, state, None, include_mock))
             .cloned()
             .collect()
     }
@@ -273,30 +398,200 @@ mod tests {
     #[tokio::test]
     async fn seed_data_has_expected_alerts() {
         let repo = make_repo();
-        let all = repo.list(None, None, true).await;
+        let all = repo.list_all(None, None, true).await;
         assert_eq!(all.len(), 6);
     }
 
     #[tokio::test]
     async fn filter_by_severity() {
         let repo = make_repo();
-        let critical = repo.list(Some("critical"), None, true).await;
+        let critical = repo.list_all(Some("critical"), None, true).await;
         assert_eq!(critical.len(), 2);
-        let info = repo.list(Some("info"), None, true).await;
+        let info = repo.list_all(Some("info"), None, true).await;
         assert_eq!(info.len(), 2);
     }
 
     #[tokio::test]
     async fn filter_by_state() {
         let repo = make_repo();
-        let new_alerts = repo.list(None, Some("new"), true).await;
+        let new_alerts = repo.list_all(None, Some("new"), true).await;
         assert_eq!(new_alerts.len(), 2);
+    }
+
+    fn make_alert(id: &str, minutes_ago: i64, severity: AlertSeverity) -> Alert {
+        make_alert_at(
+            id,
+            Utc::now() - chrono::Duration::minutes(minutes_ago),
+            severity,
+        )
+    }
+
+    fn make_alert_at(id: &str, created: chrono::DateTime<Utc>, severity: AlertSeverity) -> Alert {
+        Alert {
+            id: Uuid::parse_str(id).unwrap(),
+            alert_type: crate::models::alert::AlertType::AttestationFailure,
+            severity,
+            description: "paginated test alert".into(),
+            affected_agents: vec!["agent-1".into()],
+            state: AlertState::New,
+            created_timestamp: created,
+            acknowledged_timestamp: None,
+            assigned_to: None,
+            investigation_notes: None,
+            root_cause: None,
+            resolution: None,
+            auto_resolved: false,
+            escalation_count: 0,
+            sla_window: None,
+            source: "test".into(),
+            external_ticket_id: None,
+            mock: false,
+        }
+    }
+
+    async fn repo_with_six_alerts() -> Arc<dyn AlertRepository> {
+        let repo: Arc<dyn AlertRepository> = Arc::new(InMemoryAlertRepository {
+            alerts: RwLock::new(Vec::new()),
+        });
+        for (i, severity) in [
+            AlertSeverity::Critical,
+            AlertSeverity::Warning,
+            AlertSeverity::Info,
+            AlertSeverity::Critical,
+            AlertSeverity::Warning,
+            AlertSeverity::Info,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let alert = make_alert(
+                &format!("d0000000-0000-4000-8000-00000000000{}", i + 1),
+                i as i64,
+                severity,
+            );
+            repo.create(&alert).await.unwrap();
+        }
+        repo
+    }
+
+    #[tokio::test]
+    async fn list_serves_requested_page_with_metadata() {
+        let repo = repo_with_six_alerts().await;
+        let mut filter = AlertFilter::new(true);
+        filter.page = 2;
+        filter.page_size = 2;
+        filter.max_page_size = 10;
+
+        let page = repo.list(filter).await.unwrap();
+
+        assert_eq!(page.page, 2);
+        assert_eq!(page.page_size, 2);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.total_items, 6);
+        assert_eq!(page.total_pages, 3);
+    }
+
+    #[tokio::test]
+    async fn list_orders_newest_first_with_id_tiebreak() {
+        // A single base time so the first two alerts genuinely share a
+        // timestamp and the id ascending tie-break decides.
+        let base = Utc::now();
+        let repo = InMemoryAlertRepository {
+            alerts: RwLock::new(vec![
+                make_alert_at(
+                    "d0000000-0000-4000-8000-00000000000a",
+                    base - chrono::Duration::minutes(5),
+                    AlertSeverity::Info,
+                ),
+                make_alert_at(
+                    "d0000000-0000-4000-8000-00000000000b",
+                    base - chrono::Duration::minutes(5),
+                    AlertSeverity::Info,
+                ),
+                make_alert_at(
+                    "d0000000-0000-4000-8000-00000000000c",
+                    base - chrono::Duration::minutes(1),
+                    AlertSeverity::Info,
+                ),
+            ]),
+        };
+        let repo: Arc<dyn AlertRepository> = Arc::new(repo);
+        let mut filter = AlertFilter::new(true);
+        filter.page_size = 10;
+        filter.max_page_size = 10;
+
+        let page = repo.list(filter).await.unwrap();
+
+        let ids: Vec<Uuid> = page.items.iter().map(|a| a.id).collect();
+        let expected = vec![
+            Uuid::parse_str("d0000000-0000-4000-8000-00000000000c").unwrap(),
+            Uuid::parse_str("d0000000-0000-4000-8000-00000000000a").unwrap(),
+            Uuid::parse_str("d0000000-0000-4000-8000-00000000000b").unwrap(),
+        ];
+        assert_eq!(
+            ids, expected,
+            "same-timestamp rows must order by id ascending (FR-118)"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_filters_by_type() {
+        let repo = make_repo();
+        let mut filter = AlertFilter::new(true);
+        filter.alert_type = Some("attestation_failure".into());
+        filter.page_size = 10;
+        filter.max_page_size = 10;
+
+        let page = repo.list(filter).await.unwrap();
+        assert_eq!(page.total_items, 2, "seed data has 2 attestation failures");
+
+        let mut filter = AlertFilter::new(true);
+        filter.alert_type = Some("no_such_type".into());
+        let page = repo.list(filter).await.unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.total_items, 0, "unknown type yields empty, not error");
+    }
+
+    #[tokio::test]
+    async fn list_page_beyond_last_is_empty_with_totals() {
+        let repo = make_repo();
+        let mut filter = AlertFilter::new(true);
+        filter.page = 99;
+
+        let page = repo.list(filter).await.unwrap();
+
+        assert!(page.items.is_empty());
+        assert_eq!(page.total_items, 6);
+        assert_eq!(page.total_pages, 2);
+    }
+
+    #[tokio::test]
+    async fn list_clamps_page_size_to_cap() {
+        let repo = make_repo();
+        let mut filter = AlertFilter::new(true);
+        filter.page_size = 5_000;
+
+        let page = repo.list(filter).await.unwrap();
+
+        assert_eq!(page.page_size, MAX_ALERTS_PAGE_SIZE);
+        assert_eq!(page.items.len(), 6);
+        assert_eq!(page.total_pages, 1);
+    }
+
+    #[tokio::test]
+    async fn list_excludes_mock_data_when_include_mock_is_false() {
+        let repo = make_repo();
+        let filter = AlertFilter::new(false);
+
+        let page = repo.list(filter).await.unwrap();
+
+        assert_eq!(page.total_items, 0, "seed alerts are all mock data");
     }
 
     #[tokio::test]
     async fn acknowledge_transitions_new_to_acknowledged() {
         let repo = make_repo();
-        let new_alerts = repo.list(None, Some("new"), true).await;
+        let new_alerts = repo.list_all(None, Some("new"), true).await;
         let id = new_alerts[0].id;
 
         repo.acknowledge(id).await.unwrap();
@@ -309,7 +604,7 @@ mod tests {
     #[tokio::test]
     async fn acknowledge_rejects_non_new_state() {
         let repo = make_repo();
-        let acked = repo.list(None, Some("acknowledged"), true).await;
+        let acked = repo.list_all(None, Some("acknowledged"), true).await;
         let id = acked[0].id;
 
         let result = repo.acknowledge(id).await;
@@ -319,7 +614,7 @@ mod tests {
     #[tokio::test]
     async fn investigate_sets_assignee() {
         let repo = make_repo();
-        let new_alerts = repo.list(None, Some("new"), true).await;
+        let new_alerts = repo.list_all(None, Some("new"), true).await;
         let id = new_alerts[0].id;
 
         repo.investigate(id, Some("analyst@example.com".into()))
@@ -334,7 +629,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_sets_resolution_reason() {
         let repo = make_repo();
-        let new_alerts = repo.list(None, Some("new"), true).await;
+        let new_alerts = repo.list_all(None, Some("new"), true).await;
         let id = new_alerts[0].id;
 
         repo.resolve(id, Some("fixed the issue".into()))
@@ -349,7 +644,7 @@ mod tests {
     #[tokio::test]
     async fn dismiss_transitions_to_dismissed() {
         let repo = make_repo();
-        let new_alerts = repo.list(None, Some("new"), true).await;
+        let new_alerts = repo.list_all(None, Some("new"), true).await;
         let id = new_alerts[0].id;
 
         repo.dismiss(id).await.unwrap();
@@ -361,7 +656,7 @@ mod tests {
     #[tokio::test]
     async fn escalate_increments_count() {
         let repo = make_repo();
-        let new_alerts = repo.list(None, Some("new"), true).await;
+        let new_alerts = repo.list_all(None, Some("new"), true).await;
         let id = new_alerts[0].id;
         let before = repo.get(id).await.unwrap().escalation_count;
 
@@ -374,7 +669,7 @@ mod tests {
     #[tokio::test]
     async fn manual_resolve_leaves_auto_resolved_false() {
         let repo = make_repo();
-        let new_alerts = repo.list(None, Some("new"), true).await;
+        let new_alerts = repo.list_all(None, Some("new"), true).await;
         let id = new_alerts[0].id;
 
         repo.resolve(id, Some("fixed by operator".into()))
@@ -389,7 +684,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_auto_sets_auto_resolved_flag() {
         let repo = make_repo();
-        let new_alerts = repo.list(None, Some("new"), true).await;
+        let new_alerts = repo.list_all(None, Some("new"), true).await;
         let id = new_alerts[0].id;
 
         repo.resolve_auto(id, Some("service recovered".into()))
@@ -405,7 +700,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_auto_rejects_terminal_state() {
         let repo = make_repo();
-        let resolved = repo.list(None, Some("resolved"), true).await;
+        let resolved = repo.list_all(None, Some("resolved"), true).await;
         let id = resolved[0].id;
 
         let result = repo.resolve_auto(id, None).await;
@@ -415,7 +710,7 @@ mod tests {
     #[tokio::test]
     async fn cannot_resolve_already_resolved() {
         let repo = make_repo();
-        let resolved = repo.list(None, Some("resolved"), true).await;
+        let resolved = repo.list_all(None, Some("resolved"), true).await;
         let id = resolved[0].id;
 
         let result = repo.resolve(id, None).await;
@@ -437,7 +732,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_escalations_are_serialized() {
         let repo = make_repo();
-        let new_alerts = repo.list(None, Some("new"), true).await;
+        let new_alerts = repo.list_all(None, Some("new"), true).await;
         let id = new_alerts[0].id;
         let before = repo.get(id).await.unwrap().escalation_count;
 
@@ -460,7 +755,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_reads_during_writes() {
         let repo = make_repo();
-        let new_alerts = repo.list(None, Some("new"), true).await;
+        let new_alerts = repo.list_all(None, Some("new"), true).await;
         let id = new_alerts[0].id;
 
         let mut handles = Vec::new();
@@ -469,7 +764,7 @@ mod tests {
         for _ in 0..20 {
             let repo = repo.clone();
             handles.push(tokio::spawn(async move {
-                let _ = repo.list(None, None, true).await;
+                let _ = repo.list_all(None, None, true).await;
                 let _ = repo.get(id).await;
                 let _ = repo.summary(true).await;
             }));
