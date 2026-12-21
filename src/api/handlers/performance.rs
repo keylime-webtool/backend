@@ -113,18 +113,20 @@ pub async fn api_response_times(
 }
 
 /// GET /api/performance/config -- Live configuration with drift detection (FR-067).
-pub async fn config_drift() -> AppResult<Json<ApiResponse<serde_json::Value>>> {
-    let verifier_url =
-        std::env::var("KEYLIME_VERIFIER_URL").unwrap_or_else(|_| "http://localhost:3000".into());
-    let registrar_url =
-        std::env::var("KEYLIME_REGISTRAR_URL").unwrap_or_else(|_| "http://localhost:3001".into());
+pub async fn config_drift(
+    State(state): State<AppState>,
+) -> AppResult<Json<ApiResponse<serde_json::Value>>> {
+    let keylime = state.keylime();
+    let verifier_url = keylime.verifier_url().to_string();
+    let registrar_url = keylime.registrar_url().to_string();
+    let mtls_enabled = keylime.mtls_config().is_some();
 
     Ok(Json(ApiResponse::ok(serde_json::json!({
         "keylime_verifier_url": verifier_url,
         "keylime_registrar_url": registrar_url,
         "backend_port": 8080,
         "tls_enabled": false,
-        "mtls_enabled": false,
+        "mtls_enabled": mtls_enabled,
         "drift_detected": false,
     }))))
 }
@@ -163,6 +165,10 @@ pub(crate) fn compute_utilization_pct(active: u64, capacity: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::KeylimeConfig;
+    use crate::keylime::client::KeylimeClient;
+    use crate::repository::{InMemoryCacheBackend, Repositories};
+    use std::sync::Arc;
 
     #[test]
     fn circuit_breaker_closed_when_reachable() {
@@ -193,5 +199,65 @@ mod tests {
     #[test]
     fn utilization_empty() {
         assert_eq!(compute_utilization_pct(0, 1000), 0.0);
+    }
+
+    fn keylime_client(verifier_url: &str, registrar_url: &str) -> KeylimeClient {
+        let config = KeylimeConfig {
+            verifier_url: verifier_url.into(),
+            registrar_url: registrar_url.into(),
+            mtls: None,
+            timeout_secs: 5,
+            observation_interval_secs: 30,
+            circuit_breaker: Default::default(),
+        };
+        KeylimeClient::new(config).unwrap()
+    }
+
+    fn state_with_client_urls(verifier_url: &str, registrar_url: &str) -> AppState {
+        let repos = Repositories::in_memory();
+        AppState::new(
+            keylime_client(verifier_url, registrar_url),
+            repos.alert,
+            repos.attestation,
+            repos.policy,
+            repos.audit,
+            Arc::new(InMemoryCacheBackend::new()),
+            None,
+            false,
+        )
+    }
+
+    #[tokio::test]
+    async fn config_reports_live_client_urls() {
+        let state =
+            state_with_client_urls("http://verifier-live:9443", "http://registrar-live:9444");
+
+        let Json(response) = config_drift(State(state)).await.unwrap();
+
+        let data = response.data.expect("config payload present");
+        assert_eq!(data["keylime_verifier_url"], "http://verifier-live:9443");
+        assert_eq!(data["keylime_registrar_url"], "http://registrar-live:9444");
+        assert_eq!(data["mtls_enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn config_reports_swapped_client_urls_without_restart() {
+        let state = state_with_client_urls("http://verifier-old:8881", "http://registrar-old:8882");
+        let Json(before) = config_drift(State(state.clone())).await.unwrap();
+        assert_eq!(
+            before.data.unwrap()["keylime_verifier_url"],
+            "http://verifier-old:8881"
+        );
+
+        state.swap_keylime(keylime_client(
+            "http://verifier-new:8883",
+            "http://registrar-new:8884",
+        ));
+
+        let Json(after) = config_drift(State(state)).await.unwrap();
+
+        let data = after.data.expect("config payload present");
+        assert_eq!(data["keylime_verifier_url"], "http://verifier-new:8883");
+        assert_eq!(data["keylime_registrar_url"], "http://registrar-new:8884");
     }
 }
