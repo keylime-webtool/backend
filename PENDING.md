@@ -25,7 +25,8 @@ in `AppState` (`src/state.rs`) and `main.rs` (`src/main.rs`). The
 remaining work is repository-layer stubs and the feature handlers that
 depend on them.
 
-Last refreshed: 2026-12-17 (FR-109 chained delete shipped: optional
+Last refreshed: 2026-12-21 (FR-046/049 service_down health monitor
+shipped; previous refresh 2026-12-17 FR-109 chained delete: optional
 Registrar registration removal on the delete endpoints plus the
 `delete-registration` retry endpoint; policy management had shipped
 2026-12-16; previous refresh was 2026-12-15 after the live verification
@@ -190,6 +191,22 @@ session).
   items with correct totals. Handler, repository-contract (both
   backends), router-level, and Mockoon tests cover the scenarios;
   `GET /api/attestations` history (FR-024) is unchanged
+- **Service-down alerting (FR-046/049/115)** — a background
+  health-monitor task (`src/tasks/health.rs`) probes the Verifier and
+  Registrar independently (`probe_verifier()`/`probe_registrar()`,
+  never `list_*`) every `HEALTH_MONITOR_INTERVAL_SECS` (default 15s)
+  and, after `HEALTH_MONITOR_FAILURE_THRESHOLD` (default 3)
+  consecutive failures, raises exactly one CRITICAL `service_down`
+  alert per service (non-mock, deduplicated against any active alert
+  for that service, including across backend restarts via SQLite).
+  The first successful probe auto-resolves it
+  (`AlertRepository::resolve_auto` sets `auto_resolved` in both the
+  in-memory and SQLite backends); a later outage raises a fresh
+  alert. Raises and auto-resolves are audit-logged
+  (`SERVICE_DOWN` / `SERVICE_DOWN_AUTO_RESOLVED`, system actor).
+  Remaining FR-046 rows (frontend-side backend-unreachable, all
+  revocation channels unavailable, webhook delivery failure) and the
+  rest of FR-115 alert generation stay pending — see section 2
 - **Verified end-to-end on 2026-12-15** against a live dev deployment
 (SQLite persistence, mock Keylime fleet from `test-data/verifier.json`,
 local Keycloak demo IdP — `quay.io/keycloak/keycloak:26.0`, realm
@@ -255,35 +272,53 @@ Follow-ups (tracked in section 9):
 
 Alert lifecycle (list/get/acknowledge/investigate/resolve/dismiss/escalate) is implemented
 against `AlertRepository` (SQLite with `seed_if_empty`, or in-memory), and
-`AlertRepository::create` supports runtime alert generation — currently used
-by the notification pipeline (revocation → `attestation_failure`,
-comm_error → `agent_unresponsive`, source `keylime-notification`; FR-098).
+`AlertRepository::create` supports runtime alert generation — used by the
+notification pipeline (revocation → `attestation_failure`,
+comm_error → `agent_unresponsive`, source `keylime-notification`; FR-098)
+and by the health monitor (`service_down` per unreachable Keylime service;
+FR-046/049, shipped — see below).
 Remaining work:
 
 | Handler | File | Requirement |
 |---|---|---|
 | `update_thresholds()` | `src/api/handlers/alerts.rs` | FR-011 -- configurable alert thresholds (Admin only) |
 
-#### Pending: Automatic alert generation for down systems
+#### Automatic alert generation for down systems — Verifier/Registrar SHIPPED
 
-No `service_down` alerts are raised automatically yet. `ServiceDown` exists only as an enum variant
-(`src/models/alert.rs`) — no code path constructs or raises it. The background
-observation loop (`src/tasks/observations.rs`) records attestation observations and
-detects externally-removed agents (FR-101) but never creates service alerts. Required scenarios:
+A dedicated background health-monitor task (`src/tasks/health.rs`,
+spawned alongside the observation/metrics/notification loops in
+`src/main.rs`) probes the Verifier and Registrar independently via
+`probe_verifier()`/`probe_registrar()` every
+`HEALTH_MONITOR_INTERVAL_SECS` (default 15s). A per-service
+edge-triggered state machine declares a service Down only after
+`HEALTH_MONITOR_FAILURE_THRESHOLD` (default 3) consecutive failed
+probes (45s of outage at the defaults — brief restart blips are
+flap-suppressed) and Up again on the first successful probe:
+
+- **Up -> Down** creates exactly one CRITICAL `service_down` alert
+  per service (non-mock, so it is visible in Production;
+  `source = keylime-verifier`/`keylime-registrar`; description names
+  the endpoint and probe error), after checking for an existing
+  active alert for that service — including one left behind by a
+  previous backend run, which the monitor adopts on startup instead
+  of duplicating
+- **Down -> Up** auto-resolves that alert via the new
+  `AlertRepository::resolve_auto` (sets `auto_resolved` in both
+  backends, FR-049); a later outage raises a fresh alert
+- Raises (`SERVICE_DOWN`, CRITICAL) and auto-resolves
+  (`SERVICE_DOWN_AUTO_RESOLVED`, Info) are audit-logged with the
+  system actor; the raised alert id is the audit resource
+
+Remaining FR-046 scenarios:
 
 | Alert Condition | Alert Type | Severity | Requirement |
 |---|---|---|---|
-| **Verifier unreachable** -- backend cannot connect to Keylime Verifier API | `service_down` | CRITICAL | FR-046 |
-| **Registrar unreachable** -- backend cannot connect to Keylime Registrar API | `service_down` | CRITICAL | FR-046 |
+| **Verifier unreachable** | `service_down` | CRITICAL | FR-046 — **DONE** (health monitor above) |
+| **Registrar unreachable** | `service_down` | CRITICAL | FR-046 — **DONE** (health monitor above) |
 | **Backend unreachable** -- frontend cannot reach the backend API (frontend-side detection needed, not backend) | N/A (frontend) | CRITICAL | FR-046 |
-| **All revocation channels unavailable** -- webhook, ZeroMQ, and REST notification channels all failing | `service_down` | CRITICAL | FR-046 |
+| **All revocation channels unavailable** -- webhook, ZeroMQ, and REST notification channels all failing | `service_down` | CRITICAL | FR-046 — deferred follow-up: needs a defensible "webhook channel down" signal (it is an inbound server socket today) plus the tracked ZeroMQ health (`state.zmq_health()`); the health monitor does not half-track it |
 | **Webhook delivery failure** -- revocation notification webhook returns error / times out | `service_down` | WARNING | FR-046 |
 
-Implementation approach:
-
-- Extend the existing background observation loop (or the Verifier circuit breaker) to
-  detect Verifier/Registrar unreachability and insert/resolve `service_down` alerts in
-  `AlertRepository` (FR-049 auto-resolve on recovery); `AlertRepository::create` now exists
 - For **backend unreachable**, detection must happen in the frontend (axios interceptor or
   WebSocket disconnect handler) since the backend cannot observe its own downtime
 
@@ -468,9 +503,12 @@ need publishers on the shared `EventBus` (`src/api/events.rs`).
 3. ~~**Policy repository versioning**~~ — **DONE**: `list_versions`/
    `diff`/`rollback` in both repo backends plus the 7 policy handlers
    with Keylime write-through (FR-034/035)
-4. **Automatic alert generation (service_down)** — extend the observation loop to
-   raise/resolve `service_down` alerts in `AlertRepository` (FR-046/047/049);
-   `create()` and notification-driven alerts (FR-098) are done
+4. ~~**Automatic alert generation (service_down)**~~ — **DONE for
+   Verifier/Registrar** (FR-046/049): the dedicated health-monitor task
+   raises/auto-resolves deduplicated CRITICAL `service_down` alerts;
+   the backend-unreachable, all-revocation-channels, and webhook-
+   delivery rows remain (see section 2), as does full FR-115
+   unification of alert generation
 5. **Alert thresholds** — `update_thresholds` handler with threshold
    persistence (FR-011); `list_notifications` and the notification
    pipeline are done

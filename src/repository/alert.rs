@@ -22,6 +22,15 @@ pub trait AlertRepository: Send + Sync + 'static {
     async fn acknowledge(&self, id: Uuid) -> Result<(), String>;
     async fn investigate(&self, id: Uuid, assigned_to: Option<String>) -> Result<(), String>;
     async fn resolve(&self, id: Uuid, resolution: Option<String>) -> Result<(), String>;
+    /// Auto-resolve an alert (FR-049): like `resolve`, but marks the
+    /// alert `auto_resolved = true`. Used by background generators
+    /// (e.g. the health monitor) when the underlying condition clears
+    /// on its own. The default delegates to `resolve` so existing
+    /// implementations keep compiling; the in-memory and SQLite
+    /// backends override it to set the flag.
+    async fn resolve_auto(&self, id: Uuid, resolution: Option<String>) -> Result<(), String> {
+        self.resolve(id, resolution).await
+    }
     async fn dismiss(&self, id: Uuid) -> Result<(), String>;
     async fn escalate(&self, id: Uuid) -> Result<(), String>;
     async fn seed_if_empty(&self) {}
@@ -37,6 +46,34 @@ impl InMemoryAlertRepository {
             alerts: RwLock::new(seed_alerts()),
         }
     }
+}
+
+/// Shared resolve transition for the in-memory backend: manual
+/// resolves leave `auto_resolved` untouched, automatic ones set it
+/// (FR-049).
+fn resolve_alert(
+    alerts: &mut [Alert],
+    id: Uuid,
+    resolution: Option<String>,
+    auto_resolved: bool,
+) -> Result<(), String> {
+    let alert = alerts
+        .iter_mut()
+        .find(|a| a.id == id)
+        .ok_or_else(|| format!("alert {id} not found"))?;
+
+    if matches!(alert.state, AlertState::Resolved | AlertState::Dismissed) {
+        return Err(format!("alert already in terminal state {:?}", alert.state));
+    }
+
+    alert.state = AlertState::Resolved;
+    if auto_resolved {
+        alert.auto_resolved = true;
+    }
+    if let Some(reason) = resolution {
+        alert.resolution = Some(reason);
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -182,20 +219,12 @@ impl AlertRepository for InMemoryAlertRepository {
 
     async fn resolve(&self, id: Uuid, resolution: Option<String>) -> Result<(), String> {
         let mut alerts = self.alerts.write().unwrap();
-        let alert = alerts
-            .iter_mut()
-            .find(|a| a.id == id)
-            .ok_or_else(|| format!("alert {id} not found"))?;
+        resolve_alert(&mut alerts, id, resolution, false)
+    }
 
-        if matches!(alert.state, AlertState::Resolved | AlertState::Dismissed) {
-            return Err(format!("alert already in terminal state {:?}", alert.state));
-        }
-
-        alert.state = AlertState::Resolved;
-        if let Some(reason) = resolution {
-            alert.resolution = Some(reason);
-        }
-        Ok(())
+    async fn resolve_auto(&self, id: Uuid, resolution: Option<String>) -> Result<(), String> {
+        let mut alerts = self.alerts.write().unwrap();
+        resolve_alert(&mut alerts, id, resolution, true)
     }
 
     async fn dismiss(&self, id: Uuid) -> Result<(), String> {
@@ -340,6 +369,47 @@ mod tests {
 
         let alert = repo.get(id).await.unwrap();
         assert_eq!(alert.escalation_count, before + 1);
+    }
+
+    #[tokio::test]
+    async fn manual_resolve_leaves_auto_resolved_false() {
+        let repo = make_repo();
+        let new_alerts = repo.list(None, Some("new"), true).await;
+        let id = new_alerts[0].id;
+
+        repo.resolve(id, Some("fixed by operator".into()))
+            .await
+            .unwrap();
+
+        let alert = repo.get(id).await.unwrap();
+        assert_eq!(alert.state, AlertState::Resolved);
+        assert!(!alert.auto_resolved);
+    }
+
+    #[tokio::test]
+    async fn resolve_auto_sets_auto_resolved_flag() {
+        let repo = make_repo();
+        let new_alerts = repo.list(None, Some("new"), true).await;
+        let id = new_alerts[0].id;
+
+        repo.resolve_auto(id, Some("service recovered".into()))
+            .await
+            .unwrap();
+
+        let alert = repo.get(id).await.unwrap();
+        assert_eq!(alert.state, AlertState::Resolved);
+        assert!(alert.auto_resolved, "FR-049 auto-resolve must set the flag");
+        assert_eq!(alert.resolution.as_deref(), Some("service recovered"));
+    }
+
+    #[tokio::test]
+    async fn resolve_auto_rejects_terminal_state() {
+        let repo = make_repo();
+        let resolved = repo.list(None, Some("resolved"), true).await;
+        let id = resolved[0].id;
+
+        let result = repo.resolve_auto(id, None).await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ use tracing_subscriber::EnvFilter;
 use keylime_webtool_backend::api::routes;
 use keylime_webtool_backend::audit::service::AuditService;
 use keylime_webtool_backend::auth::service::{auth_service_from_env, AuthService};
-use keylime_webtool_backend::config::{KeylimeConfig, SiemConfig};
+use keylime_webtool_backend::config::{HealthMonitorConfig, KeylimeConfig, SiemConfig};
 use keylime_webtool_backend::keylime::client::KeylimeClient;
 use keylime_webtool_backend::repository::{
     CacheBackend, InMemoryCacheBackend, RedisCacheBackend, Repositories, SqliteDb,
@@ -18,7 +18,8 @@ use keylime_webtool_backend::services::notification_ingest::load_revocation_publ
 use keylime_webtool_backend::settings_store;
 use keylime_webtool_backend::state::AppState;
 use keylime_webtool_backend::tasks::{
-    background_notification_subscriber, background_observation_loop, metrics_collection_loop,
+    background_health_monitor_loop, background_notification_subscriber,
+    background_observation_loop, metrics_collection_loop,
 };
 
 #[cfg(not(tarpaulin_include))]
@@ -153,6 +154,9 @@ async fn main() -> anyhow::Result<()> {
     // SIEM integration settings (FR-063): env-driven like the OIDC
     // settings; Prometheus scraping is enabled by default.
     let siem = SiemConfig::from_env();
+    // Service-down alerting (FR-046/049): env-driven like the other
+    // background-task settings.
+    let health_monitor = HealthMonitorConfig::from_env();
     let metrics_interval_secs: u64 = std::env::var("METRICS_INTERVAL_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -194,6 +198,16 @@ async fn main() -> anyhow::Result<()> {
         observation_interval_secs,
         shutdown_rx.clone(),
     ));
+
+    if health_monitor.enabled {
+        tokio::spawn(background_health_monitor_loop(
+            state.clone(),
+            health_monitor,
+            shutdown_rx.clone(),
+        ));
+    } else {
+        tracing::info!("health monitor disabled (HEALTH_MONITOR_ENABLED=false)");
+    }
 
     if state.notifications().enabled {
         tokio::spawn(background_notification_subscriber(

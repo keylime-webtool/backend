@@ -731,9 +731,46 @@ mod tests {
             Some("root cause fixed"),
             "[{label}] resolve should set resolution text"
         );
+        assert!(
+            !resolved.auto_resolved,
+            "[{label}] manual resolve must leave auto_resolved false"
+        );
 
         let reject = alert.resolve(terminal_id, None).await;
         assert!(reject.is_err(), "[{label}] resolve terminal should fail");
+    }
+
+    async fn assert_resolve_auto_contract(
+        alert: &Arc<dyn AlertRepository>,
+        new_id: Uuid,
+        terminal_id: Uuid,
+        label: &str,
+    ) {
+        alert
+            .resolve_auto(new_id, Some("service recovered".into()))
+            .await
+            .unwrap();
+        let resolved = alert.get(new_id).await.unwrap();
+        assert_eq!(
+            resolved.state,
+            AlertState::Resolved,
+            "[{label}] resolve_auto should set Resolved"
+        );
+        assert!(
+            resolved.auto_resolved,
+            "[{label}] resolve_auto must set auto_resolved (FR-049)"
+        );
+        assert_eq!(
+            resolved.resolution.as_deref(),
+            Some("service recovered"),
+            "[{label}] resolve_auto should set resolution text"
+        );
+
+        let reject = alert.resolve_auto(terminal_id, None).await;
+        assert!(
+            reject.is_err(),
+            "[{label}] resolve_auto terminal should fail"
+        );
     }
 
     #[tokio::test]
@@ -763,6 +800,35 @@ mod tests {
         let new_id = Uuid::parse_str(SEED_IDS[2]).unwrap();
         let resolved_id = Uuid::parse_str(SEED_IDS[3]).unwrap();
         assert_resolve_contract(&repos.alert, new_id, resolved_id, "sqlite").await;
+    }
+
+    #[tokio::test]
+    async fn resolve_auto_equivalence_in_memory() {
+        let repos = Repositories::in_memory();
+        let new_id = Uuid::parse_str(SEED_IDS[0]).unwrap();
+        let resolved_id = Uuid::parse_str(SEED_IDS[3]).unwrap();
+        assert_resolve_auto_contract(&repos.alert, new_id, resolved_id, "in-memory").await;
+    }
+
+    #[tokio::test]
+    async fn resolve_auto_equivalence_sqlite() {
+        let db = test_db().await;
+        insert_alert(
+            &db.pool,
+            &make_test_alert(SEED_IDS[0], AlertSeverity::Critical, AlertState::New),
+        )
+        .await
+        .unwrap();
+        insert_alert(
+            &db.pool,
+            &make_test_alert(SEED_IDS[3], AlertSeverity::Info, AlertState::Resolved),
+        )
+        .await
+        .unwrap();
+        let repos = db.repositories();
+        let new_id = Uuid::parse_str(SEED_IDS[0]).unwrap();
+        let resolved_id = Uuid::parse_str(SEED_IDS[3]).unwrap();
+        assert_resolve_auto_contract(&repos.alert, new_id, resolved_id, "sqlite").await;
     }
 
     async fn assert_dismiss_contract(

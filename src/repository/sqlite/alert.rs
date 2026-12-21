@@ -226,32 +226,11 @@ impl AlertRepository for SqliteAlertRepository {
     }
 
     async fn resolve(&self, id: Uuid, resolution: Option<String>) -> Result<(), String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        let id_str = id.to_string();
+        resolve_alert(&self.pool, id, resolution, false).await
+    }
 
-        let row = sqlx::query("SELECT state FROM alerts WHERE id = ?")
-            .bind(&id_str)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("alert {id} not found"))?;
-
-        let state: &str = row.get("state");
-        if state == "resolved" || state == "dismissed" {
-            return Err(format!("alert already in terminal state {state}"));
-        }
-
-        sqlx::query(
-            "UPDATE alerts SET state = 'resolved', resolution = COALESCE(?, resolution) WHERE id = ?",
-        )
-        .bind(&resolution)
-        .bind(&id_str)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        tx.commit().await.map_err(|e| e.to_string())?;
-        Ok(())
+    async fn resolve_auto(&self, id: Uuid, resolution: Option<String>) -> Result<(), String> {
+        resolve_alert(&self.pool, id, resolution, true).await
     }
 
     async fn dismiss(&self, id: Uuid) -> Result<(), String> {
@@ -323,6 +302,44 @@ impl AlertRepository for SqliteAlertRepository {
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+/// Shared resolve transition for the SQLite backend: manual resolves
+/// leave `auto_resolved` untouched, automatic ones set it (FR-049).
+async fn resolve_alert(
+    pool: &SqlitePool,
+    id: Uuid,
+    resolution: Option<String>,
+    auto_resolved: bool,
+) -> Result<(), String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let id_str = id.to_string();
+
+    let row = sqlx::query("SELECT state FROM alerts WHERE id = ?")
+        .bind(&id_str)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("alert {id} not found"))?;
+
+    let state: &str = row.get("state");
+    if state == "resolved" || state == "dismissed" {
+        return Err(format!("alert already in terminal state {state}"));
+    }
+
+    sqlx::query(
+        "UPDATE alerts SET state = 'resolved', resolution = COALESCE(?, resolution), \
+         auto_resolved = CASE WHEN ? THEN 1 ELSE auto_resolved END WHERE id = ?",
+    )
+    .bind(&resolution)
+    .bind(auto_resolved as i32)
+    .bind(&id_str)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub(crate) async fn insert_alert(pool: &SqlitePool, alert: &Alert) -> crate::error::AppResult<()> {
@@ -498,6 +515,36 @@ mod tests {
         let alert = repo.get(id_new).await.unwrap();
         assert_eq!(alert.state, AlertState::Resolved);
         assert_eq!(alert.resolution.as_deref(), Some("fixed"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_manual_resolve_leaves_auto_resolved_false() {
+        let (repo, id_new, _, _) = seeded_repo().await;
+        repo.resolve(id_new, Some("fixed by operator".into()))
+            .await
+            .unwrap();
+        let alert = repo.get(id_new).await.unwrap();
+        assert_eq!(alert.state, AlertState::Resolved);
+        assert!(!alert.auto_resolved);
+    }
+
+    #[tokio::test]
+    async fn sqlite_resolve_auto_sets_auto_resolved_flag() {
+        let (repo, id_new, _, _) = seeded_repo().await;
+        repo.resolve_auto(id_new, Some("service recovered".into()))
+            .await
+            .unwrap();
+        let alert = repo.get(id_new).await.unwrap();
+        assert_eq!(alert.state, AlertState::Resolved);
+        assert!(alert.auto_resolved, "FR-049 auto-resolve must set the flag");
+        assert_eq!(alert.resolution.as_deref(), Some("service recovered"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_resolve_auto_rejects_terminal_state() {
+        let (repo, _, _, id_resolved) = seeded_repo().await;
+        let result = repo.resolve_auto(id_resolved, None).await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]
