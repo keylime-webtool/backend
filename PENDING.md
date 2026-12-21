@@ -274,9 +274,12 @@ Alert lifecycle (list/get/acknowledge/investigate/resolve/dismiss/escalate) is i
 against `AlertRepository` (SQLite with `seed_if_empty`, or in-memory), and
 `AlertRepository::create` supports runtime alert generation — used by the
 notification pipeline (revocation → `attestation_failure`,
-comm_error → `agent_unresponsive`, source `keylime-notification`; FR-098)
-and by the health monitor (`service_down` per unreachable Keylime service;
-FR-046/049, shipped — see below).
+comm_error → `agent_unresponsive`, source `keylime-notification`; FR-098),
+by the health monitor (`service_down` per unreachable Keylime service;
+FR-046/049, shipped — see below), and by the observation loop's
+consecutive-failure monitor (`attestation_failure` per persistently
+failing agent, source `attestation-monitor`; FR-011/047 — see the
+attestation-failure table below).
 Remaining work:
 
 | Handler | File | Requirement |
@@ -322,16 +325,23 @@ Remaining FR-046 scenarios:
 - For **backend unreachable**, detection must happen in the frontend (axios interceptor or
   WebSocket disconnect handler) since the backend cannot observe its own downtime
 
-#### Pending: Alert generation from attestation failures
+#### Alert generation from attestation failures
 
-Notifications from Keylime now generate alerts (FR-098, shipped), but
-locally-detected attestation failures do not yet:
+Notifications from Keylime generate alerts (FR-098, shipped), and the
+consecutive-failure alert is now shipped too (FR-011/047): the
+observation loop (`src/services/attestation_failure_alerts.rs`) raises
+one WARNING `attestation_failure` alert per agent whose consecutive
+failed attestations reach `ATTESTATION_ALERT_FAILURE_THRESHOLD`
+(default 3), using the higher of the verifier-reported counter (push
+mode) and the dashboard's own observation streak (pull mode), with
+auto-resolve on recovery (FR-049) and audit logging. Still pending
+from the original table:
 
 | Alert Condition | Alert Type | Severity | Requirement |
 |---|---|---|---|
 | Agent attestation quote invalid | `attestation_failure` | CRITICAL | FR-025/047 |
 | Agent IMA policy violation | `policy_violation` | CRITICAL | FR-025/047 |
-| Agent consecutive failures exceed threshold | `attestation_failure` | WARNING | FR-011/047 |
+| ~~Agent consecutive failures exceed threshold~~ | `attestation_failure` | WARNING | FR-011/047 — **SHIPPED** |
 | Certificate approaching expiry (≤30 days) | `cert_expiry` | WARNING | FR-051 |
 | Certificate critical expiry (≤7 days) | `cert_expiry` | CRITICAL | FR-051 |
 | PCR value change detected | `pcr_change` | INFO | FR-021/022 |

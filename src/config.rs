@@ -460,6 +460,57 @@ impl HealthMonitorConfig {
     }
 }
 
+/// Consecutive-attestation-failure alert settings (FR-011/047).
+/// The observation loop raises a WARNING `attestation_failure`
+/// alert when an agent's verifier-reported consecutive failure
+/// count reaches `failure_threshold`, and auto-resolves it when
+/// the count drops back below (agent attested successfully again).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttestationAlertConfig {
+    /// Master switch for consecutive-failure alerts.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Consecutive failures at/above which the alert is raised.
+    #[serde(default = "default_attestation_alert_failure_threshold")]
+    pub failure_threshold: u32,
+}
+
+impl Default for AttestationAlertConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+            failure_threshold: default_attestation_alert_failure_threshold(),
+        }
+    }
+}
+
+/// Environment variables read by `AttestationAlertConfig::from_env`.
+pub const ATTESTATION_ALERT_ENABLED_ENV: &str = "ATTESTATION_ALERT_ENABLED";
+pub const ATTESTATION_ALERT_FAILURE_THRESHOLD_ENV: &str = "ATTESTATION_ALERT_FAILURE_THRESHOLD";
+
+impl AttestationAlertConfig {
+    /// Attestation-alert settings from the environment, following
+    /// the `HealthMonitorConfig::from_env` convention. Unset,
+    /// unparsable, or zero numeric values fall back to the defaults.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Testable core of `from_env`: the lookup closure abstracts over
+    /// the process environment so tests need no global env mutation.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            enabled: lookup(ATTESTATION_ALERT_ENABLED_ENV)
+                .and_then(|value| env_flag_value(&value))
+                .unwrap_or(true),
+            failure_threshold: lookup(ATTESTATION_ALERT_FAILURE_THRESHOLD_ENV)
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|value| *value > 0)
+                .unwrap_or_else(default_attestation_alert_failure_threshold),
+        }
+    }
+}
+
 fn env_flag_value(raw: &str) -> Option<bool> {
     match raw.to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
@@ -522,6 +573,9 @@ fn default_health_monitor_interval_secs() -> u64 {
     15
 }
 fn default_health_monitor_failure_threshold() -> u32 {
+    3
+}
+fn default_attestation_alert_failure_threshold() -> u32 {
     3
 }
 fn default_ssh_port() -> u16 {

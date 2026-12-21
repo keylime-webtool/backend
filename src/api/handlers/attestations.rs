@@ -267,6 +267,25 @@ pub(crate) async fn record_agent_observations(state: &AppState) {
 
         let success = !agent_state.is_failed();
 
+        // FR-011/047: evaluate the consecutive-failure alert from the
+        // verifier-reported counter for every fetched agent, before the
+        // recording dedup below can skip this observation. Pull-mode
+        // verifiers never report a counter, so the dashboard's own
+        // observation streak is the fallback signal (FR-011/047).
+        let observation_streak = state.record_attestation_outcome(&agent.agent_id, success);
+        let failure_detail = if success {
+            String::new()
+        } else {
+            build_failure_reason(&agent, agent_state)
+        };
+        crate::services::attestation_failure_alerts::evaluate_consecutive_failure_alert(
+            state,
+            &agent.agent_id,
+            keylime_consecutive_failures(&agent).max(observation_streak),
+            &failure_detail,
+        )
+        .await;
+
         if !state.should_record_attestation(&agent.agent_id, success) {
             continue;
         }

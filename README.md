@@ -615,6 +615,27 @@ and raises service-down alerts:
 | `HEALTH_MONITOR_INTERVAL_SECS` | `15` | Seconds between Verifier/Registrar probe cycles. |
 | `HEALTH_MONITOR_FAILURE_THRESHOLD` | `3` | Consecutive failed probes before a service is declared down (at the defaults, detection takes ~45s of outage). Zero/invalid values fall back to the defaults. |
 
+### Consecutive Attestation Failure Alerts (FR-011/047)
+
+The background observation loop evaluates every agent on each tick
+and raises one WARNING `attestation_failure` alert (source
+`attestation-monitor`, non-mock) per agent whose consecutive failed
+attestations reach the threshold; a successful attestation
+auto-resolves it (FR-049). Raises and auto-resolves are audit-logged
+(`ATTESTATION_ALERT_RAISED` / `ATTESTATION_ALERT_AUTO_RESOLVED`).
+
+The failure count is the higher of the verifier-reported
+`consecutive_attestation_failures` counter (push mode) and the
+dashboard's own streak of consecutive failed observations — pull-mode
+(v2) verifiers never report a counter, so a persistently FAILED agent
+crosses the threshold through the observation streak (at the default
+30s interval, roughly 90s after it starts failing).
+
+| Variable | Default | Description |
+|---|---|---|
+| `ATTESTATION_ALERT_ENABLED` | `true` | Master switch for consecutive-failure alerts. |
+| `ATTESTATION_ALERT_FAILURE_THRESHOLD` | `3` | Consecutive failures at/above which the alert is raised. Zero/invalid values fall back to the default. |
+
 ### Testing with mocks
 
 Mockoon cannot push (no ZeroMQ, no outbound POSTs), so notification

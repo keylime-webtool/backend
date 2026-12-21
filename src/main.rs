@@ -9,7 +9,9 @@ use tracing_subscriber::EnvFilter;
 use keylime_webtool_backend::api::routes;
 use keylime_webtool_backend::audit::service::AuditService;
 use keylime_webtool_backend::auth::service::{auth_service_from_env, AuthService};
-use keylime_webtool_backend::config::{HealthMonitorConfig, KeylimeConfig, SiemConfig};
+use keylime_webtool_backend::config::{
+    AttestationAlertConfig, HealthMonitorConfig, KeylimeConfig, SiemConfig,
+};
 use keylime_webtool_backend::keylime::client::KeylimeClient;
 use keylime_webtool_backend::repository::{
     CacheBackend, InMemoryCacheBackend, RedisCacheBackend, Repositories, SqliteDb,
@@ -157,6 +159,9 @@ async fn main() -> anyhow::Result<()> {
     // Service-down alerting (FR-046/049): env-driven like the other
     // background-task settings.
     let health_monitor = HealthMonitorConfig::from_env();
+    // Consecutive-attestation-failure alerting (FR-011/047): env-driven
+    // so the raise threshold can be lowered for testing.
+    let attestation_alerts = AttestationAlertConfig::from_env();
     let metrics_interval_secs: u64 = std::env::var("METRICS_INTERVAL_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -174,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_notification_repo(repos.notification)
     .with_notifications(notifications, revocation_key)
+    .with_attestation_alerts(attestation_alerts)
     .with_siem(siem)
     .with_audit_service(audit_service)
     .with_auth(auth_service);

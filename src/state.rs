@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use crate::api::events::EventBus;
 use crate::audit::service::AuditService;
 use crate::auth::service::{AuthService, AuthSettings};
-use crate::config::{NotificationsConfig, SiemConfig, SshConfig};
+use crate::config::{AttestationAlertConfig, NotificationsConfig, SiemConfig, SshConfig};
 use crate::keylime::client::KeylimeClient;
 use crate::repository::{
     AlertRepository, AttestationRepository, AuditRepository, CacheBackend, NotificationRepository,
@@ -32,6 +32,36 @@ const RECENT_DELETE_CAPACITY: usize = 1000;
 struct AttestationSnapshot {
     success: bool,
     recorded_at: Instant,
+}
+
+/// Consecutive failed observations per agent (FR-011/047). Verifiers
+/// report a consecutive-failure counter only for push-mode agents;
+/// for pull-mode agents this streak is the only available signal.
+struct AttestationStreaks {
+    counts: HashMap<String, u64>,
+}
+
+impl AttestationStreaks {
+    fn new() -> Self {
+        Self {
+            counts: HashMap::new(),
+        }
+    }
+
+    /// Record one observation outcome and return the agent's current
+    /// consecutive-failure streak. A successful observation resets it.
+    fn observe(&mut self, agent_id: &str, failed: bool) -> u64 {
+        if !failed {
+            self.counts.remove(agent_id);
+            return 0;
+        }
+        let streak = self
+            .counts
+            .get(agent_id)
+            .map_or(1, |count| count.saturating_add(1));
+        self.counts.insert(agent_id.to_string(), streak);
+        streak
+    }
 }
 
 /// Bounded, TTL-based memory of agents deleted through the dashboard,
@@ -74,7 +104,9 @@ pub struct AppState {
     seed_mock_data: Arc<AtomicBool>,
     ssh_config: Arc<SshConfig>,
     attestation_tracker: Arc<RwLock<HashMap<String, AttestationSnapshot>>>,
+    attestation_streaks: Arc<RwLock<AttestationStreaks>>,
     notifications: NotificationsConfig,
+    attestation_alerts: AttestationAlertConfig,
     siem: SiemConfig,
     revocation_key: Option<Arc<RsaPublicKey>>,
     events: EventBus,
@@ -109,7 +141,9 @@ impl AppState {
             seed_mock_data: Arc::new(AtomicBool::new(seed_mock_data)),
             ssh_config: Arc::new(SshConfig::default()),
             attestation_tracker: Arc::new(RwLock::new(HashMap::new())),
+            attestation_streaks: Arc::new(RwLock::new(AttestationStreaks::new())),
             notifications: NotificationsConfig::default(),
+            attestation_alerts: AttestationAlertConfig::default(),
             siem: SiemConfig::default(),
             revocation_key: None,
             events: EventBus::new(),
@@ -174,6 +208,17 @@ impl AppState {
 
     pub fn notifications(&self) -> &NotificationsConfig {
         &self.notifications
+    }
+
+    /// Wire consecutive-attestation-failure alert settings
+    /// (FR-011/047, production startup); defaults raise at 3.
+    pub fn with_attestation_alerts(mut self, config: AttestationAlertConfig) -> Self {
+        self.attestation_alerts = config;
+        self
+    }
+
+    pub fn attestation_alerts(&self) -> &AttestationAlertConfig {
+        &self.attestation_alerts
     }
 
     pub fn revocation_key(&self) -> Option<Arc<RsaPublicKey>> {
@@ -265,6 +310,18 @@ impl AppState {
                 recorded_at: Instant::now(),
             },
         );
+    }
+
+    /// Record one attestation observation outcome per agent and return
+    /// its current consecutive-failure streak (FR-011/047). Unlike the
+    /// dedup tracker above, this counts *every* observation so failed
+    /// agents cross the alert threshold even when the verifier reports
+    /// no `consecutive_attestation_failures` counter (pull mode).
+    pub fn record_attestation_outcome(&self, agent_id: &str, success: bool) -> u64 {
+        self.attestation_streaks
+            .write()
+            .unwrap()
+            .observe(agent_id, !success)
     }
 }
 
@@ -367,6 +424,34 @@ mod tests {
         }
         let count = deleted.entries.lock().unwrap().len();
         assert_eq!(count, RECENT_DELETE_CAPACITY);
+    }
+
+    #[test]
+    fn attestation_streak_increments_per_failed_observation() {
+        let state = test_state();
+        assert_eq!(state.record_attestation_outcome("agent-1", false), 1);
+        assert_eq!(state.record_attestation_outcome("agent-1", false), 2);
+        assert_eq!(state.record_attestation_outcome("agent-1", false), 3);
+    }
+
+    #[test]
+    fn attestation_streak_resets_on_success() {
+        let state = test_state();
+        state.record_attestation_outcome("agent-1", false);
+        state.record_attestation_outcome("agent-1", false);
+        assert_eq!(state.record_attestation_outcome("agent-1", true), 0);
+        assert_eq!(state.record_attestation_outcome("agent-1", false), 1);
+    }
+
+    #[test]
+    fn attestation_streaks_are_tracked_per_agent() {
+        let state = test_state();
+        state.record_attestation_outcome("agent-1", false);
+        assert_eq!(
+            state.record_attestation_outcome("agent-2", false),
+            1,
+            "agents must not share streaks"
+        );
     }
 
     #[test]
