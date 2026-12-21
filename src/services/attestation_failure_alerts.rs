@@ -130,7 +130,7 @@ async fn resolve_failure_alert(state: &AppState, agent_id: &str, consecutive_fai
 async fn find_active_failure_alert(state: &AppState, agent_id: &str) -> Option<Alert> {
     state
         .alert_repo
-        .list(None, None, false)
+        .list_all(None, None, false)
         .await
         .into_iter()
         .find(|alert| {
@@ -231,7 +231,7 @@ mod tests {
     async fn failure_alerts(state: &AppState, agent_id: &str) -> Vec<Alert> {
         state
             .alert_repo
-            .list(None, None, true)
+            .list_all(None, None, true)
             .await
             .into_iter()
             .filter(|alert| {

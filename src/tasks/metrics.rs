@@ -102,8 +102,11 @@ fn publish_agent_metrics(totals: &HashMap<&str, ModeTotals>) {
 }
 
 /// Alert counts labelled by severity and lifecycle state (FR-025/047).
+///
+/// Uses the repository-internal unbounded read: the gauge must count
+/// every alert, not one page of the FR-118 paginated list.
 async fn collect_alert_metrics(state: &AppState) {
-    let alerts = state.alert_repo.list(None, None, true).await;
+    let alerts = state.alert_repo.list_all(None, None, true).await;
     let mut counts: HashMap<(&str, &str), u64> = HashMap::new();
     for alert in &alerts {
         let severity = severity_label(&alert.severity);

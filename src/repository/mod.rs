@@ -9,7 +9,10 @@ pub mod sqlite;
 #[cfg(test)]
 mod repository_tests;
 
-pub use alert::{AlertRepository, InMemoryAlertRepository};
+pub use alert::{
+    AlertFilter, AlertRepository, InMemoryAlertRepository, DEFAULT_ALERTS_PAGE_SIZE,
+    MAX_ALERTS_PAGE_SIZE,
+};
 pub use attestation::{
     AttestationRepository, FailureFilter, FallbackAttestationRepository,
     DEFAULT_FAILURES_PAGE_SIZE, MAX_FAILURES_PAGE_SIZE,

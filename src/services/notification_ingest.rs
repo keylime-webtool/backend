@@ -634,7 +634,7 @@ mod tests {
     async fn count_alerts_with_source(state: &AppState, source: &str) -> usize {
         state
             .alert_repo
-            .list(None, None, true)
+            .list_all(None, None, true)
             .await
             .iter()
             .filter(|a| a.source == source)
@@ -988,7 +988,7 @@ mod tests {
 
         let alerts = state
             .alert_repo
-            .list(None, Some("new"), true)
+            .list_all(None, Some("new"), true)
             .await
             .into_iter()
             .filter(|a| a.source == "keylime-notification")
@@ -1018,7 +1018,7 @@ mod tests {
 
         let alerts = state
             .alert_repo
-            .list(None, None, true)
+            .list_all(None, None, true)
             .await
             .into_iter()
             .filter(|a| a.source == "keylime-notification")

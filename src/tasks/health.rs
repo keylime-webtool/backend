@@ -380,7 +380,7 @@ async fn find_active_service_down_alert(
 ) -> Option<Alert> {
     state
         .alert_repo
-        .list(None, None, false)
+        .list_all(None, None, false)
         .await
         .into_iter()
         .find(|alert| {
@@ -518,7 +518,7 @@ mod tests {
     async fn service_down_alerts(state: &AppState, service: MonitoredService) -> Vec<Alert> {
         state
             .alert_repo
-            .list(None, None, true)
+            .list_all(None, None, true)
             .await
             .into_iter()
             .filter(|alert| {

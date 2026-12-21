@@ -11,14 +11,85 @@ use crate::models::alert::{Alert, AlertSeverity, AlertSummary};
 use crate::models::notification::{
     KeylimeNotificationType, NotificationFilter, NotificationRecord,
 };
+use crate::repository::{AlertFilter, DEFAULT_ALERTS_PAGE_SIZE, MAX_ALERTS_PAGE_SIZE};
 use crate::state::AppState;
 
+/// Query parameters for the paginated alert list (FR-118).
+///
+/// `page`/`page_size` are signed so values below 1 (including
+/// negatives) reach validation and are rejected with a named 400
+/// instead of a generic deserialization error.
+///
+/// `per_page` is a deprecated alias for `page_size`, kept for the
+/// currently deployed frontend (FR-117 contract); when both are
+/// present `page_size` wins. Remove the alias once the frontend
+/// migrates to `page_size`.
 #[derive(Debug, Deserialize)]
 pub struct AlertListParams {
     pub severity: Option<String>,
     pub state: Option<String>,
-    pub page: Option<u64>,
-    pub per_page: Option<u64>,
+    #[serde(rename = "type")]
+    pub alert_type: Option<String>,
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+    pub per_page: Option<i64>,
+}
+
+/// Environment variable overriding the alert-list page-size cap
+/// (default [`MAX_ALERTS_PAGE_SIZE`], FR-118 "configurable maximum").
+pub const ALERTS_MAX_PAGE_SIZE_ENV: &str = "ALERTS_MAX_PAGE_SIZE";
+
+/// The configured maximum page size: the env override when it parses
+/// to a positive integer, otherwise the FR-118 default of 100.
+fn alerts_max_page_size() -> u64 {
+    alerts_max_page_size_from(std::env::var(ALERTS_MAX_PAGE_SIZE_ENV).ok())
+}
+
+fn alerts_max_page_size_from(raw: Option<String>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|maximum| *maximum > 0)
+        .unwrap_or(MAX_ALERTS_PAGE_SIZE)
+}
+
+/// Pagination validated at the handler boundary (FR-118):
+/// `page`/`page_size` below 1 are rejected naming the offending
+/// parameter, and an excessive `page_size` is clamped to the
+/// configured cap (and reported as served).
+#[derive(Debug, PartialEq)]
+struct ValidatedAlertQuery {
+    page: u64,
+    page_size: u64,
+    max_page_size: u64,
+}
+
+fn validate_alert_query(params: &AlertListParams) -> AppResult<ValidatedAlertQuery> {
+    let page = match params.page {
+        Some(page) if page < 1 => {
+            return Err(AppError::BadRequest(format!(
+                "invalid 'page' parameter: must be >= 1 (got {page})"
+            )));
+        }
+        Some(page) => page as u64,
+        None => 1,
+    };
+    // `per_page` is the deprecated alias (FR-117); an explicit
+    // `page_size` always wins over it.
+    let requested_page_size = params.page_size.or(params.per_page);
+    let page_size = match requested_page_size {
+        Some(page_size) if page_size < 1 => {
+            return Err(AppError::BadRequest(format!(
+                "invalid 'page_size' parameter: must be >= 1 (got {page_size})"
+            )));
+        }
+        Some(page_size) => page_size as u64,
+        None => DEFAULT_ALERTS_PAGE_SIZE,
+    };
+    let max_page_size = alerts_max_page_size();
+    Ok(ValidatedAlertQuery {
+        page,
+        page_size: page_size.min(max_page_size),
+        max_page_size,
+    })
 }
 
 /// Append an `alert_action` audit entry for a successful lifecycle change,
@@ -40,37 +111,32 @@ async fn record_alert_action(state: &AppState, alert_id: Uuid, result: &str, act
 }
 
 /// GET /api/alerts -- Alert management dashboard (FR-047).
+///
+/// Every successful response is one page inside the standard
+/// `PaginatedResponse` wrapper (FR-118): `page` (1-based, default 1)
+/// and `page_size` (default 5, aligned with the FR-111/FR-117
+/// frontend entries-per-page default, capped at the configurable
+/// maximum, default 100) select the slice, and the optional
+/// severity/type/state filters compose with pagination — totals
+/// always describe the filtered set. There is no unbounded mode.
 pub async fn list_alerts(
     State(state): State<AppState>,
     Query(params): Query<AlertListParams>,
 ) -> AppResult<Json<ApiResponse<PaginatedResponse<Alert>>>> {
-    let alerts = state
-        .alert_repo
-        .list(
-            params.severity.as_deref(),
-            params.state.as_deref(),
-            state.seed_mock_data(),
-        )
-        .await;
+    let query = validate_alert_query(&params)?;
 
-    let page = params.page.unwrap_or(1).max(1);
-    let per_page = params.per_page.unwrap_or(25).min(100);
-    let total_items = alerts.len() as u64;
-    let total_pages = (total_items + per_page - 1) / per_page.max(1);
-    let start = ((page - 1) * per_page) as usize;
-    let items: Vec<Alert> = alerts
-        .into_iter()
-        .skip(start)
-        .take(per_page as usize)
-        .collect();
+    let filter = AlertFilter {
+        severity: params.severity.clone(),
+        state: params.state.clone(),
+        alert_type: params.alert_type.clone(),
+        include_mock: state.seed_mock_data(),
+        page: query.page,
+        page_size: query.page_size,
+        max_page_size: query.max_page_size,
+    };
+    let page = state.alert_repo.list(filter).await?;
 
-    Ok(Json(ApiResponse::ok(PaginatedResponse {
-        items,
-        page,
-        page_size: per_page,
-        total_items,
-        total_pages,
-    })))
+    Ok(Json(ApiResponse::ok(page)))
 }
 
 /// GET /api/alerts/summary -- Alert summary KPIs for dashboard.
@@ -324,12 +390,170 @@ mod tests {
         })
     }
 
+    fn alert_params() -> AlertListParams {
+        AlertListParams {
+            severity: None,
+            state: None,
+            alert_type: None,
+            page: None,
+            page_size: None,
+            per_page: None,
+        }
+    }
+
+    fn make_runtime_alert(id: &str, minutes_ago: i64) -> Alert {
+        Alert {
+            id: Uuid::parse_str(id).unwrap(),
+            alert_type: crate::models::alert::AlertType::AttestationFailure,
+            severity: AlertSeverity::Warning,
+            description: "runtime alert".into(),
+            affected_agents: vec!["agent-1".into()],
+            state: crate::models::alert::AlertState::New,
+            created_timestamp: chrono::Utc::now() - chrono::Duration::minutes(minutes_ago),
+            acknowledged_timestamp: None,
+            assigned_to: None,
+            investigation_notes: None,
+            root_cause: None,
+            resolution: None,
+            auto_resolved: false,
+            escalation_count: 0,
+            sla_window: None,
+            source: "test".into(),
+            external_ticket_id: None,
+            mock: false,
+        }
+    }
+
+    async fn state_with_runtime_alerts(count: i64) -> AppState {
+        let state = test_state();
+        for i in 0..count {
+            let alert = make_runtime_alert(&format!("f0000000-0000-4000-8000-{:012}", i), i);
+            state.alert_repo.create(&alert).await.unwrap();
+        }
+        state
+    }
+
+    async fn alerts_page(state: AppState, params: AlertListParams) -> PaginatedResponse<Alert> {
+        let Json(response) = list_alerts(State(state), Query(params)).await.unwrap();
+        response.data.expect("response carries data")
+    }
+
+    #[test]
+    fn alert_query_defaults_to_first_page_of_five() {
+        let query = validate_alert_query(&alert_params()).unwrap();
+        assert_eq!(query.page, 1);
+        assert_eq!(query.page_size, DEFAULT_ALERTS_PAGE_SIZE);
+        assert_eq!(query.max_page_size, MAX_ALERTS_PAGE_SIZE);
+    }
+
+    #[test]
+    fn alert_query_rejects_page_below_one() {
+        for invalid in [0, -1] {
+            let mut params = alert_params();
+            params.page = Some(invalid);
+            match validate_alert_query(&params) {
+                Err(AppError::BadRequest(message)) => {
+                    assert!(
+                        message.contains("'page'"),
+                        "message must name page: {message}"
+                    );
+                }
+                other => panic!("expected BadRequest naming page, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn alert_query_rejects_page_size_below_one() {
+        for invalid in [0, -5] {
+            let mut params = alert_params();
+            params.page_size = Some(invalid);
+            match validate_alert_query(&params) {
+                Err(AppError::BadRequest(message)) => {
+                    assert!(
+                        message.contains("'page_size'"),
+                        "message must name page_size: {message}"
+                    );
+                }
+                other => panic!("expected BadRequest naming page_size, got {other:?}"),
+            }
+
+            // The deprecated alias is rejected the same way.
+            let mut params = alert_params();
+            params.per_page = Some(invalid);
+            assert!(matches!(
+                validate_alert_query(&params),
+                Err(AppError::BadRequest(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn alert_query_clamps_excessive_page_size_to_cap() {
+        let mut params = alert_params();
+        params.page_size = Some(5_000);
+        let query = validate_alert_query(&params).unwrap();
+        assert_eq!(query.page_size, MAX_ALERTS_PAGE_SIZE);
+    }
+
+    #[test]
+    fn alerts_max_page_size_falls_back_to_default() {
+        assert_eq!(alerts_max_page_size_from(None), MAX_ALERTS_PAGE_SIZE);
+        assert_eq!(
+            alerts_max_page_size_from(Some("0".into())),
+            MAX_ALERTS_PAGE_SIZE
+        );
+        assert_eq!(
+            alerts_max_page_size_from(Some("not-a-number".into())),
+            MAX_ALERTS_PAGE_SIZE
+        );
+        assert_eq!(alerts_max_page_size_from(Some("50".into())), 50);
+    }
+
+    #[tokio::test]
+    async fn list_alerts_serves_requested_page_from_the_repository() {
+        let state = state_with_runtime_alerts(7).await;
+
+        let page = alerts_page(state.clone(), alert_params()).await;
+        assert_eq!(page.page, 1);
+        assert_eq!(page.page_size, 5);
+        assert_eq!(page.items.len(), 5);
+        assert_eq!(page.total_items, 7);
+        assert_eq!(page.total_pages, 2);
+
+        let mut params = alert_params();
+        params.page = Some(2);
+        let page = alerts_page(state, params).await;
+        assert_eq!(page.page, 2);
+        assert_eq!(page.items.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn list_alerts_per_page_alias_still_works_and_page_size_wins() {
+        let state = state_with_runtime_alerts(7).await;
+
+        let mut params = alert_params();
+        params.per_page = Some(3);
+        let page = alerts_page(state.clone(), params).await;
+        assert_eq!(page.page_size, 3, "the deprecated alias must be honoured");
+        assert_eq!(page.items.len(), 3);
+
+        let mut params = alert_params();
+        params.page_size = Some(4);
+        params.per_page = Some(3);
+        let page = alerts_page(state, params).await;
+        assert_eq!(
+            page.page_size, 4,
+            "an explicit page_size wins over per_page"
+        );
+    }
+
     #[tokio::test]
     async fn acknowledge_records_alert_action_audit_entry() {
         let state = test_state();
         let id = state
             .alert_repo
-            .list(None, Some("new"), true)
+            .list_all(None, Some("new"), true)
             .await
             .first()
             .unwrap()
@@ -360,7 +584,7 @@ mod tests {
         let state = test_state();
         let id = state
             .alert_repo
-            .list(None, Some("acknowledged"), true)
+            .list_all(None, Some("acknowledged"), true)
             .await
             .first()
             .unwrap()
