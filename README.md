@@ -592,6 +592,29 @@ table); environment variables fill whatever the file leaves unset.
 | `SIEM_SPLUNK_TOKEN` | unset | Splunk HEC token (never returned by the API). |
 | `METRICS_INTERVAL_SECS` | `30` | How often the background collector refreshes the gauges/histograms. |
 
+### Service Down Alerts (FR-046/049)
+
+A background health-monitor task probes the Keylime Verifier and
+Registrar independently (`probe_verifier()`/`probe_registrar()`)
+and raises service-down alerts:
+
+- A service is declared down only after
+  `HEALTH_MONITOR_FAILURE_THRESHOLD` **consecutive** failed probes
+  (edge-triggered debounce — brief restart blips do not alert);
+  exactly one CRITICAL `service_down` alert is created per outage
+  (non-mock, so it shows in Production; deduplicated against any
+  active alert for that service, including across backend restarts).
+- The first successful probe auto-resolves the alert
+  (`auto_resolved: true`, FR-049); a later outage raises a fresh one.
+- Raises and auto-resolves are audit-logged (`SERVICE_DOWN` /
+  `SERVICE_DOWN_AUTO_RESOLVED`, system actor).
+
+| Variable | Default | Description |
+|---|---|---|
+| `HEALTH_MONITOR_ENABLED` | `true` | Run the background health monitor. |
+| `HEALTH_MONITOR_INTERVAL_SECS` | `15` | Seconds between Verifier/Registrar probe cycles. |
+| `HEALTH_MONITOR_FAILURE_THRESHOLD` | `3` | Consecutive failed probes before a service is declared down (at the defaults, detection takes ~45s of outage). Zero/invalid values fall back to the defaults. |
+
 ### Testing with mocks
 
 Mockoon cannot push (no ZeroMQ, no outbound POSTs), so notification

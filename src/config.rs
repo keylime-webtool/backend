@@ -398,6 +398,68 @@ impl NotificationsConfig {
     }
 }
 
+/// Background Verifier/Registrar health-monitor settings (FR-046,
+/// FR-049, FR-115). The monitor probes both Keylime services on an
+/// interval and raises a CRITICAL `service_down` alert only after
+/// `failure_threshold` consecutive failed probes, suppressing brief
+/// restart blips; the first successful probe auto-resolves it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthMonitorConfig {
+    /// Master switch for the health-monitor task.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Seconds between probe cycles.
+    #[serde(default = "default_health_monitor_interval_secs")]
+    pub interval_secs: u64,
+    /// Consecutive failed probes required before a service is
+    /// declared down (edge trigger; recovery needs one success).
+    #[serde(default = "default_health_monitor_failure_threshold")]
+    pub failure_threshold: u32,
+}
+
+impl Default for HealthMonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+            interval_secs: default_health_monitor_interval_secs(),
+            failure_threshold: default_health_monitor_failure_threshold(),
+        }
+    }
+}
+
+/// Environment variables read by `HealthMonitorConfig::from_env`.
+pub const HEALTH_MONITOR_ENABLED_ENV: &str = "HEALTH_MONITOR_ENABLED";
+pub const HEALTH_MONITOR_INTERVAL_SECS_ENV: &str = "HEALTH_MONITOR_INTERVAL_SECS";
+pub const HEALTH_MONITOR_FAILURE_THRESHOLD_ENV: &str = "HEALTH_MONITOR_FAILURE_THRESHOLD";
+
+impl HealthMonitorConfig {
+    /// Health-monitor settings from the environment, following the
+    /// `SiemConfig::from_env` convention. Unset, unparsable, or zero
+    /// numeric values fall back to the defaults (a zero interval
+    /// would busy-loop the probe task).
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Testable core of `from_env`: the lookup closure abstracts over
+    /// the process environment so tests need no global env mutation.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            enabled: lookup(HEALTH_MONITOR_ENABLED_ENV)
+                .and_then(|value| env_flag_value(&value))
+                .unwrap_or(true),
+            interval_secs: lookup(HEALTH_MONITOR_INTERVAL_SECS_ENV)
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| *value > 0)
+                .unwrap_or_else(default_health_monitor_interval_secs),
+            failure_threshold: lookup(HEALTH_MONITOR_FAILURE_THRESHOLD_ENV)
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|value| *value > 0)
+                .unwrap_or_else(default_health_monitor_failure_threshold),
+        }
+    }
+}
+
 fn env_flag_value(raw: &str) -> Option<bool> {
     match raw.to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
@@ -455,6 +517,12 @@ fn default_hash_algorithm() -> String {
 }
 fn default_observation_interval_secs() -> u64 {
     30
+}
+fn default_health_monitor_interval_secs() -> u64 {
+    15
+}
+fn default_health_monitor_failure_threshold() -> u32 {
+    3
 }
 fn default_ssh_port() -> u16 {
     22
@@ -635,5 +703,61 @@ mod tests {
     fn siem_config_from_lookup_invalid_flag_falls_back_to_enabled() {
         let config = SiemConfig::from_lookup(|_| Some("yes-please".into()));
         assert!(config.prometheus_enabled);
+    }
+
+    #[test]
+    fn health_monitor_config_defaults() {
+        let config = HealthMonitorConfig::default();
+        assert!(config.enabled);
+        assert_eq!(config.interval_secs, 15);
+        assert_eq!(config.failure_threshold, 3);
+    }
+
+    #[test]
+    fn health_monitor_config_empty_toml_uses_defaults() {
+        let config: HealthMonitorConfig = toml::from_str("").unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.interval_secs, 15);
+        assert_eq!(config.failure_threshold, 3);
+    }
+
+    #[test]
+    fn health_monitor_config_from_lookup_reads_all_fields() {
+        let config = HealthMonitorConfig::from_lookup(|key| match key {
+            "HEALTH_MONITOR_ENABLED" => Some("false".into()),
+            "HEALTH_MONITOR_INTERVAL_SECS" => Some("5".into()),
+            "HEALTH_MONITOR_FAILURE_THRESHOLD" => Some("2".into()),
+            _ => None,
+        });
+        assert!(!config.enabled);
+        assert_eq!(config.interval_secs, 5);
+        assert_eq!(config.failure_threshold, 2);
+    }
+
+    #[test]
+    fn health_monitor_config_from_lookup_defaults_when_unset() {
+        let config = HealthMonitorConfig::from_lookup(|_| None);
+        assert!(config.enabled);
+        assert_eq!(config.interval_secs, 15);
+        assert_eq!(config.failure_threshold, 3);
+    }
+
+    #[test]
+    fn health_monitor_config_from_lookup_rejects_zero_and_invalid_numbers() {
+        let config = HealthMonitorConfig::from_lookup(|key| match key {
+            "HEALTH_MONITOR_INTERVAL_SECS" => Some("0".into()),
+            "HEALTH_MONITOR_FAILURE_THRESHOLD" => Some("not-a-number".into()),
+            _ => None,
+        });
+        assert_eq!(config.interval_secs, 15);
+        assert_eq!(config.failure_threshold, 3);
+    }
+
+    #[test]
+    fn health_monitor_config_from_lookup_accepts_flag_spellings() {
+        for value in ["0", "no", "off"] {
+            let config = HealthMonitorConfig::from_lookup(|_| Some(value.to_string()));
+            assert!(!config.enabled, "value {value} must disable");
+        }
     }
 }
