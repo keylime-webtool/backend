@@ -117,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
             let repos = db.repositories();
             if seed_mock_data {
                 repos.alert.seed_if_empty().await;
+                repos.attestation.seed_if_empty().await;
             }
             repos
         }
