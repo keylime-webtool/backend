@@ -8,8 +8,8 @@ use uuid::Uuid;
 use crate::api::response::PaginatedResponse;
 use crate::error::{AppError, AppResult};
 use crate::models::attestation::{
-    AttestationFailure, AttestationResult, CorrelatedIncident, FailureResultFilter, PipelineResult,
-    TimelineBucket,
+    AttestationFailure, AttestationResult, CorrelationType, FailureResultFilter, FailureType,
+    Incident, PipelineResult, TimelineBucket,
 };
 
 /// Default page size for the paginated failure list (FR-112), aligned
@@ -20,6 +20,75 @@ pub const DEFAULT_FAILURES_PAGE_SIZE: u64 = 5;
 /// Deployments may lower or raise it via `FailureFilter::max_page_size`
 /// (the handler resolves it from `ATTESTATION_FAILURES_MAX_PAGE_SIZE`).
 pub const MAX_FAILURES_PAGE_SIZE: u64 = 100;
+
+/// Default page size for the paginated incident list (FR-122), aligned
+/// with the frontend entries-per-page default (FR-121).
+pub const DEFAULT_INCIDENTS_PAGE_SIZE: u64 = 5;
+
+/// Default maximum page size for the paginated incident list (FR-122).
+/// Deployments may lower or raise it via `IncidentFilter::max_page_size`
+/// (the handler resolves it from `INCIDENTS_MAX_PAGE_SIZE`).
+pub const MAX_INCIDENTS_PAGE_SIZE: u64 = 100;
+
+/// Filter carried through `AttestationRepository::correlate_incidents`
+/// (FR-122): optional correlation type and the requested page.
+/// Implementations filter first, then slice exactly one page, so
+/// totals always describe the filtered set. This is the sole backing
+/// query for FR-121, ordered newest-first by `created_at` with `id`
+/// as the deterministic tie-break, and counts individual incidents.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IncidentFilter {
+    pub page: u64,
+    pub page_size: u64,
+    pub max_page_size: u64,
+    pub correlation_type: Option<CorrelationType>,
+}
+
+impl IncidentFilter {
+    /// Unfiltered first page with the FR-122 defaults.
+    pub fn new() -> Self {
+        Self {
+            page: 1,
+            page_size: DEFAULT_INCIDENTS_PAGE_SIZE,
+            max_page_size: MAX_INCIDENTS_PAGE_SIZE,
+            correlation_type: None,
+        }
+    }
+
+    /// Page actually served (1-based; zero clamps to the first page).
+    pub fn served_page(&self) -> u64 {
+        self.page.max(1)
+    }
+
+    /// Page size actually served: never below 1, never above the cap.
+    pub fn served_page_size(&self) -> u64 {
+        self.page_size.clamp(1, self.max_page_size.max(1))
+    }
+
+    /// Offset of the served page within the filtered set.
+    pub fn offset(&self) -> u64 {
+        (self.served_page() - 1).saturating_mul(self.served_page_size())
+    }
+
+    /// Wrap one served page with pagination metadata computed over the
+    /// filtered set (`total_items` counts every match, not this page).
+    pub fn paginated(&self, items: Vec<Incident>, total_items: u64) -> PaginatedResponse<Incident> {
+        let page_size = self.served_page_size();
+        PaginatedResponse {
+            items,
+            page: self.served_page(),
+            page_size,
+            total_items,
+            total_pages: total_items.div_ceil(page_size),
+        }
+    }
+}
+
+impl Default for IncidentFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Filter carried through `AttestationRepository::list_failures`
 /// (FR-112): time range, optional FR-110 result category, and the
@@ -109,8 +178,17 @@ pub trait AttestationRepository: Send + Sync + 'static {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> AppResult<Vec<AttestationResult>>;
-    async fn correlate_incidents(&self) -> AppResult<Vec<CorrelatedIncident>>;
-    async fn get_incident(&self, id: Uuid) -> AppResult<Option<CorrelatedIncident>>;
+    /// One page of correlated incidents (FR-122). Filtering
+    /// (correlation_type) applies before slicing, and `page_size` is
+    /// capped at `filter.max_page_size`. Pages beyond the last return
+    /// empty items with correct totals, never an error. This is the
+    /// sole backing query for FR-121, ordered newest-first
+    /// (`created_at DESC, id ASC`), and counts individual incidents.
+    async fn correlate_incidents(
+        &self,
+        filter: IncidentFilter,
+    ) -> AppResult<PaginatedResponse<Incident>>;
+    async fn get_incident(&self, id: Uuid) -> AppResult<Option<Incident>>;
     async fn query_counts(
         &self,
         start: DateTime<Utc>,
@@ -179,13 +257,74 @@ const DRAIN_TARGET: usize = 80_000;
 
 pub struct FallbackAttestationRepository {
     results: RwLock<Vec<AttestationResult>>,
+    incidents: RwLock<Vec<Incident>>,
 }
 
 impl FallbackAttestationRepository {
     pub fn new() -> Self {
         Self {
             results: RwLock::new(Vec::new()),
+            incidents: RwLock::new(Vec::new()),
         }
+    }
+
+    /// Insert an incident directly (test helper / future correlation engine).
+    pub fn insert_incident(&self, incident: Incident) {
+        self.incidents.write().unwrap().push(incident);
+    }
+
+    /// Seed `count` synthetic incidents with deterministic ordering
+    /// (newest-first by `created_at`, `id` tie-break) and correlation
+    /// distribution matching the FR-122 test fixtures: the first 33 are
+    /// Temporal, the remainder cycle through the other types. Used by
+    /// pagination tests to generate 200 or 100_000 incidents without
+    /// manual per-incident construction.
+    pub fn seed_incidents(&self, count: usize) {
+        let now = Utc::now();
+        let mut incidents = self.incidents.write().unwrap();
+        incidents.clear();
+        incidents.reserve(count);
+        for i in 0..count {
+            let correlation_type = if i < 33 {
+                CorrelationType::Temporal
+            } else {
+                match (i - 33) % 3 {
+                    0 => CorrelationType::Causal,
+                    1 => CorrelationType::Topological,
+                    _ => CorrelationType::PolicyLinked,
+                }
+            };
+            // Deterministic UUID v5 from correlation key for stable id ordering.
+            let id = Uuid::new_v5(
+                &Uuid::NAMESPACE_OID,
+                format!("incident-{}-{:?}", i, correlation_type).as_bytes(),
+            );
+            incidents.push(Incident {
+                id,
+                correlation_type,
+                severity: "high".into(),
+                affected_agents: vec![format!("agent-{}", i % 50)],
+                failure_type: FailureType::QuoteInvalid,
+                created_at: now - Duration::minutes(i as i64),
+                updated_at: now - Duration::minutes(i as i64),
+                failure_count: 1,
+                root_cause: Some("test root cause".into()),
+                recommended_action: Some("investigate".into()),
+                audit_link: None,
+                status: "open".into(),
+            });
+        }
+        // Ensure ordering matches repository contract: newest first.
+        incidents.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    /// Clear all stored incidents (test helper).
+    pub fn clear_incidents(&self) {
+        self.incidents.write().unwrap().clear();
     }
 }
 
@@ -221,6 +360,27 @@ impl FallbackAttestationRepository {
             .collect();
         failures.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| a.id.cmp(&b.id)));
         failures
+    }
+
+    /// Incidents matching the optional correlation type, ordered
+    /// newest-first by `created_at` with deterministic `id` tie-break
+    /// (FR-122). Filtering applies before pagination so totals
+    /// describe the filtered set.
+    fn incident_results(&self, correlation_type: Option<CorrelationType>) -> Vec<Incident> {
+        let incidents = self.incidents.read().unwrap();
+        let mut filtered: Vec<Incident> = incidents
+            .iter()
+            .filter(|incident| {
+                correlation_type.map_or(true, |filter| incident.correlation_type == filter)
+            })
+            .cloned()
+            .collect();
+        filtered.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        filtered
     }
 }
 
@@ -337,12 +497,24 @@ impl AttestationRepository for FallbackAttestationRepository {
         Ok(self.failure_results(&start, &end, None))
     }
 
-    async fn correlate_incidents(&self) -> AppResult<Vec<CorrelatedIncident>> {
-        Err(AppError::Internal("not implemented".into()))
+    async fn correlate_incidents(
+        &self,
+        filter: IncidentFilter,
+    ) -> AppResult<PaginatedResponse<Incident>> {
+        let incidents = self.incident_results(filter.correlation_type);
+        let total_items = incidents.len() as u64;
+        let offset = filter.offset() as usize;
+        let items = incidents
+            .into_iter()
+            .skip(offset)
+            .take(filter.served_page_size() as usize)
+            .collect();
+        Ok(filter.paginated(items, total_items))
     }
 
-    async fn get_incident(&self, _id: Uuid) -> AppResult<Option<CorrelatedIncident>> {
-        Err(AppError::Internal("not implemented".into()))
+    async fn get_incident(&self, id: Uuid) -> AppResult<Option<Incident>> {
+        let incidents = self.incidents.read().unwrap();
+        Ok(incidents.iter().find(|incident| incident.id == id).cloned())
     }
 
     async fn query_counts(
@@ -390,7 +562,7 @@ impl AttestationRepository for FallbackAttestationRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::attestation::FailureType;
+    use crate::models::attestation::{CorrelationType, FailureType, Incident};
 
     fn make_result(success: bool) -> AttestationResult {
         AttestationResult {
@@ -719,5 +891,108 @@ mod tests {
         assert_eq!(total_success, 4);
         assert_eq!(total_failed, 2);
         assert_eq!(total_timed_out, 3);
+    }
+
+    #[tokio::test]
+    async fn fallback_correlate_incidents_paginates_and_filters_by_correlation_type() {
+        let repo = FallbackAttestationRepository::new();
+        repo.seed_incidents(40);
+        // 33 temporal + 7 causal from seeding
+        let mut filter = IncidentFilter::new();
+        filter.correlation_type = Some(CorrelationType::Temporal);
+        filter.page_size = 25;
+        filter.max_page_size = 25;
+        let page = repo.correlate_incidents(filter.clone()).await.unwrap();
+        assert_eq!(page.items.len(), 25);
+        assert_eq!(page.total_items, 33);
+        assert_eq!(page.total_pages, 2);
+        assert!(page
+            .items
+            .iter()
+            .all(|inc| inc.correlation_type == CorrelationType::Temporal));
+
+        filter.page = 2;
+        let page = repo.correlate_incidents(filter.clone()).await.unwrap();
+        assert_eq!(page.items.len(), 8);
+        assert_eq!(page.total_items, 33);
+
+        filter.page = 99;
+        let page = repo.correlate_incidents(filter).await.unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.total_items, 33);
+        assert_eq!(page.total_pages, 2);
+    }
+
+    #[tokio::test]
+    async fn fallback_correlate_incidents_clamps_page_size_to_cap() {
+        let repo = FallbackAttestationRepository::new();
+        repo.seed_incidents(15);
+        let mut filter = IncidentFilter::new();
+        filter.page_size = 5_000;
+        filter.max_page_size = 10;
+        let page = repo.correlate_incidents(filter).await.unwrap();
+        assert_eq!(page.page_size, 10);
+        assert_eq!(page.items.len(), 10);
+        assert_eq!(page.total_items, 15);
+        assert_eq!(page.total_pages, 2);
+    }
+
+    #[tokio::test]
+    async fn fallback_correlate_incidents_ordering_is_stable_across_pages() {
+        let repo = FallbackAttestationRepository::new();
+        let timestamp = Utc::now();
+        let mut ids = Vec::new();
+        for _ in 0..6 {
+            let id = Uuid::new_v4();
+            ids.push(id);
+            repo.insert_incident(Incident {
+                id,
+                correlation_type: CorrelationType::Temporal,
+                severity: "high".into(),
+                affected_agents: vec!["agent-1".into()],
+                failure_type: FailureType::QuoteInvalid,
+                created_at: timestamp,
+                updated_at: timestamp,
+                failure_count: 1,
+                root_cause: None,
+                recommended_action: None,
+                audit_link: None,
+                status: "open".into(),
+            });
+        }
+        ids.sort();
+
+        let mut seen = Vec::new();
+        for page_number in 1..=3 {
+            let mut filter = IncidentFilter::new();
+            filter.page = page_number;
+            filter.page_size = 2;
+            filter.max_page_size = 100;
+            let page = repo.correlate_incidents(filter).await.unwrap();
+            assert_eq!(page.items.len(), 2);
+            seen.extend(page.items.iter().map(|inc| inc.id));
+        }
+        assert_eq!(seen, ids, "same-timestamp rows must order by ID");
+    }
+
+    #[tokio::test]
+    async fn fallback_get_incident_returns_correct_incident() {
+        let repo = FallbackAttestationRepository::new();
+        repo.seed_incidents(5);
+        let page = repo
+            .correlate_incidents(IncidentFilter::new())
+            .await
+            .unwrap();
+        let id = page.items[0].id;
+        let incident = repo.get_incident(id).await.unwrap().unwrap();
+        assert_eq!(incident.id, id);
+    }
+
+    #[tokio::test]
+    async fn fallback_get_incident_returns_none_for_unknown() {
+        let repo = FallbackAttestationRepository::new();
+        repo.seed_incidents(1);
+        let incident = repo.get_incident(Uuid::new_v4()).await.unwrap();
+        assert!(incident.is_none());
     }
 }

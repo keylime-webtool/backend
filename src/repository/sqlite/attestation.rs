@@ -7,9 +7,9 @@ use crate::api::response::PaginatedResponse;
 use crate::error::{AppError, AppResult};
 use crate::models::attestation::{
     AttestationFailure, AttestationResult, CorrelatedIncident, FailureResultFilter, FailureType,
-    PipelineResult, TimelineBucket,
+    Incident, PipelineResult, TimelineBucket,
 };
-use crate::repository::attestation::FailureFilter;
+use crate::repository::attestation::{FailureFilter, IncidentFilter};
 use crate::repository::AttestationRepository;
 
 pub struct SqliteAttestationRepository {
@@ -52,7 +52,108 @@ fn row_to_attestation_result(row: &sqlx::sqlite::SqliteRow) -> AttestationResult
     }
 }
 
-fn row_to_incident(row: &sqlx::sqlite::SqliteRow) -> CorrelatedIncident {
+fn row_to_incident(row: &sqlx::sqlite::SqliteRow) -> Incident {
+    // Backward compatibility: older DB rows may have only the legacy columns
+    // (failure_ids, suggested_root_cause). New columns are optional and fall
+    // back to defaults when missing or NULL.
+    let severity = row
+        .try_get::<Option<String>, _>("severity")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "high".to_string());
+
+    let affected_agents: Vec<String> = row
+        .try_get::<Option<String>, _>("affected_agents")
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .or_else(|| {
+            row.try_get::<Option<String>, _>("failure_ids")
+                .ok()
+                .flatten()
+                .and_then(|json| {
+                    serde_json::from_str::<Vec<Uuid>>(&json)
+                        .ok()
+                        .map(|ids| ids.into_iter().map(|id| id.to_string()).collect())
+                })
+        })
+        .unwrap_or_default();
+
+    let failure_type = row
+        .try_get::<Option<String>, _>("failure_type")
+        .ok()
+        .flatten()
+        .map(|raw| parse_enum::<FailureType>(&raw))
+        .unwrap_or(FailureType::Unknown);
+
+    let created_at = row
+        .get::<&str, _>("created_at")
+        .parse::<DateTime<Utc>>()
+        .expect("valid timestamp");
+
+    let updated_at = row
+        .try_get::<Option<String>, _>("updated_at")
+        .ok()
+        .flatten()
+        .and_then(|raw| raw.parse::<DateTime<Utc>>().ok())
+        .unwrap_or(created_at);
+
+    let failure_count = row
+        .try_get::<Option<i64>, _>("failure_count")
+        .ok()
+        .flatten()
+        .map(|count| count as usize)
+        .unwrap_or_else(|| {
+            row.try_get::<Option<String>, _>("failure_ids")
+                .ok()
+                .flatten()
+                .and_then(|json| serde_json::from_str::<Vec<Uuid>>(&json).ok())
+                .map(|ids| ids.len().max(1))
+                .unwrap_or(1)
+        });
+
+    let root_cause = row
+        .try_get::<Option<String>, _>("root_cause")
+        .ok()
+        .flatten()
+        .or_else(|| {
+            row.try_get::<Option<String>, _>("suggested_root_cause")
+                .ok()
+                .flatten()
+        });
+
+    let recommended_action = row
+        .try_get::<Option<String>, _>("recommended_action")
+        .ok()
+        .flatten();
+    let audit_link = row
+        .try_get::<Option<String>, _>("audit_link")
+        .ok()
+        .flatten();
+    let status = row
+        .try_get::<Option<String>, _>("status")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "open".to_string());
+
+    Incident {
+        id: Uuid::parse_str(row.get::<&str, _>("id")).expect("valid uuid"),
+        correlation_type: parse_enum(row.get::<&str, _>("correlation_type")),
+        severity,
+        affected_agents,
+        failure_type,
+        created_at,
+        updated_at,
+        failure_count,
+        root_cause,
+        recommended_action,
+        audit_link,
+        status,
+    }
+}
+
+#[allow(dead_code)]
+fn row_to_legacy_incident(row: &sqlx::sqlite::SqliteRow) -> CorrelatedIncident {
     let failure_ids_json: String = row.get("failure_ids");
     let failure_ids: Vec<Uuid> = serde_json::from_str(&failure_ids_json).unwrap_or_default();
 
@@ -101,6 +202,30 @@ fn failure_page_query(filter: &FailureFilter) -> QueryBuilder<Sqlite> {
     );
     bind_failure_where(&mut builder, filter);
     builder.push(" ORDER BY timestamp DESC, id ASC LIMIT ");
+    builder.push_bind(filter.served_page_size() as i64);
+    builder.push(" OFFSET ");
+    builder.push_bind(filter.offset() as i64);
+    builder
+}
+
+/// Shared `WHERE` binds for the incident count and page queries (FR-122).
+fn bind_incident_where(builder: &mut QueryBuilder<Sqlite>, filter: &IncidentFilter) {
+    if let Some(correlation_type) = filter.correlation_type {
+        builder.push(" AND correlation_type = ");
+        builder.push_bind(serialize_enum(&correlation_type));
+    }
+}
+
+fn incident_count_query(filter: &IncidentFilter) -> QueryBuilder<Sqlite> {
+    let mut builder = QueryBuilder::new("SELECT COUNT(*) FROM correlated_incidents WHERE 1=1");
+    bind_incident_where(&mut builder, filter);
+    builder
+}
+
+fn incident_page_query(filter: &IncidentFilter) -> QueryBuilder<Sqlite> {
+    let mut builder = QueryBuilder::new("SELECT * FROM correlated_incidents WHERE 1=1");
+    bind_incident_where(&mut builder, filter);
+    builder.push(" ORDER BY created_at DESC, id ASC LIMIT ");
     builder.push_bind(filter.served_page_size() as i64);
     builder.push(" OFFSET ");
     builder.push_bind(filter.offset() as i64);
@@ -220,15 +345,24 @@ impl AttestationRepository for SqliteAttestationRepository {
         Ok(rows.iter().map(row_to_attestation_result).collect())
     }
 
-    async fn correlate_incidents(&self) -> AppResult<Vec<CorrelatedIncident>> {
-        let rows = sqlx::query("SELECT * FROM correlated_incidents ORDER BY created_at DESC")
-            .fetch_all(&self.pool)
+    async fn correlate_incidents(
+        &self,
+        filter: IncidentFilter,
+    ) -> AppResult<PaginatedResponse<Incident>> {
+        let mut count_builder = incident_count_query(&filter);
+        let total_items: i64 = count_builder
+            .build_query_scalar()
+            .fetch_one(&self.pool)
             .await?;
 
-        Ok(rows.iter().map(row_to_incident).collect())
+        let mut page_builder = incident_page_query(&filter);
+        let rows: Vec<sqlx::sqlite::SqliteRow> = page_builder.build().fetch_all(&self.pool).await?;
+        let items = rows.iter().map(row_to_incident).collect();
+
+        Ok(filter.paginated(items, total_items.max(0) as u64))
     }
 
-    async fn get_incident(&self, id: Uuid) -> AppResult<Option<CorrelatedIncident>> {
+    async fn get_incident(&self, id: Uuid) -> AppResult<Option<Incident>> {
         let row = sqlx::query("SELECT * FROM correlated_incidents WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
@@ -410,31 +544,39 @@ mod tests {
         let repo = db.attestation_repo();
 
         let incident_id = Uuid::new_v4();
-        let failure_ids = vec![Uuid::new_v4(), Uuid::new_v4()];
-        let failure_ids_json = serde_json::to_string(&failure_ids).unwrap();
+        let affected_agents = vec!["agent-1".to_string(), "agent-2".to_string()];
+        let affected_agents_json = serde_json::to_string(&affected_agents).unwrap();
+        let created_at = Utc::now();
+        let updated_at = created_at;
 
         sqlx::query(
-            "INSERT INTO correlated_incidents (id, failure_ids, correlation_type, \
-             suggested_root_cause, recommended_action, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO correlated_incidents (id, correlation_type, severity, \
+             affected_agents, failure_type, created_at, updated_at, failure_count, \
+             root_cause, recommended_action, audit_link, status) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(incident_id.to_string())
-        .bind(&failure_ids_json)
         .bind("temporal")
+        .bind("high")
+        .bind(&affected_agents_json)
+        .bind("QUOTE_INVALID")
+        .bind(created_at.to_rfc3339())
+        .bind(updated_at.to_rfc3339())
+        .bind(2_i64)
         .bind("clock drift")
         .bind("sync NTP")
-        .bind(Utc::now().to_rfc3339())
+        .bind(Option::<String>::None)
+        .bind("open")
         .execute(&db.pool)
         .await
         .unwrap();
 
         let incident = repo.get_incident(incident_id).await.unwrap().unwrap();
-        assert_eq!(incident.failure_ids.len(), 2);
+        assert_eq!(incident.affected_agents.len(), 2);
         assert_eq!(incident.correlation_type, CorrelationType::Temporal);
-        assert_eq!(
-            incident.suggested_root_cause.as_deref(),
-            Some("clock drift")
-        );
+        assert_eq!(incident.root_cause.as_deref(), Some("clock drift"));
+        assert_eq!(incident.failure_count, 2);
+        assert_eq!(incident.failure_type, FailureType::QuoteInvalid);
     }
 
     #[tokio::test]
@@ -444,33 +586,197 @@ mod tests {
 
         for (i, cause) in ["clock drift", "network partition"].iter().enumerate() {
             let incident_id = Uuid::new_v4();
-            let failure_ids = vec![Uuid::new_v4()];
-            let failure_ids_json = serde_json::to_string(&failure_ids).unwrap();
             let created_at = (Utc::now() + Duration::seconds(i as i64)).to_rfc3339();
+            let affected_agents = serde_json::to_string(&vec![format!("agent-{}", i)]).unwrap();
 
             sqlx::query(
-                "INSERT INTO correlated_incidents (id, failure_ids, correlation_type, \
-                 suggested_root_cause, recommended_action, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO correlated_incidents (id, correlation_type, severity, \
+                 affected_agents, failure_type, created_at, updated_at, failure_count, \
+                 root_cause, recommended_action, status) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(incident_id.to_string())
-            .bind(&failure_ids_json)
             .bind("temporal")
+            .bind("high")
+            .bind(&affected_agents)
+            .bind("QUOTE_INVALID")
+            .bind(&created_at)
+            .bind(&created_at)
+            .bind(1_i64)
             .bind(*cause)
             .bind("investigate")
-            .bind(&created_at)
+            .bind("open")
             .execute(&db.pool)
             .await
             .unwrap();
         }
 
-        let incidents = repo.correlate_incidents().await.unwrap();
-        assert_eq!(incidents.len(), 2);
+        let page = repo
+            .correlate_incidents(IncidentFilter::new())
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.total_items, 2);
         assert_eq!(
-            incidents[0].suggested_root_cause.as_deref(),
+            page.items[0].root_cause.as_deref(),
             Some("network partition"),
             "should be ordered by created_at DESC"
         );
+    }
+
+    #[tokio::test]
+    async fn sqlite_correlate_incidents_paginates_and_filters_by_correlation_type() {
+        let db = test_db().await;
+        let repo = db.attestation_repo();
+        let now = Utc::now();
+        for i in 0..33 {
+            let incident_id = Uuid::new_v4();
+            let created_at = (now - Duration::minutes(i)).to_rfc3339();
+            let affected_agents = serde_json::to_string(&vec![format!("agent-{}", i)]).unwrap();
+            sqlx::query(
+                "INSERT INTO correlated_incidents (id, correlation_type, severity, \
+                 affected_agents, failure_type, created_at, updated_at, failure_count, status) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(incident_id.to_string())
+            .bind("temporal")
+            .bind("high")
+            .bind(&affected_agents)
+            .bind("QUOTE_INVALID")
+            .bind(&created_at)
+            .bind(&created_at)
+            .bind(1_i64)
+            .bind("open")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        for i in 33..40 {
+            let incident_id = Uuid::new_v4();
+            let created_at = (now - Duration::minutes(i)).to_rfc3339();
+            let affected_agents = serde_json::to_string(&vec![format!("agent-{}", i)]).unwrap();
+            sqlx::query(
+                "INSERT INTO correlated_incidents (id, correlation_type, severity, \
+                 affected_agents, failure_type, created_at, updated_at, failure_count, status) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(incident_id.to_string())
+            .bind("causal")
+            .bind("high")
+            .bind(&affected_agents)
+            .bind("QUOTE_INVALID")
+            .bind(&created_at)
+            .bind(&created_at)
+            .bind(1_i64)
+            .bind("open")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+
+        let mut filter = IncidentFilter::new();
+        filter.correlation_type = Some(CorrelationType::Temporal);
+        filter.page_size = 25;
+        filter.max_page_size = 25;
+        let page = repo.correlate_incidents(filter.clone()).await.unwrap();
+        assert_eq!(page.items.len(), 25);
+        assert_eq!(page.total_items, 33);
+        assert_eq!(page.total_pages, 2);
+        assert!(page
+            .items
+            .iter()
+            .all(|inc| inc.correlation_type == CorrelationType::Temporal));
+
+        filter.page = 2;
+        let page = repo.correlate_incidents(filter.clone()).await.unwrap();
+        assert_eq!(page.items.len(), 8);
+        assert_eq!(page.total_items, 33);
+
+        filter.page = 99;
+        let page = repo.correlate_incidents(filter).await.unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.total_items, 33);
+        assert_eq!(page.total_pages, 2);
+    }
+
+    #[tokio::test]
+    async fn sqlite_correlate_incidents_clamps_page_size_and_beyond_last() {
+        let db = test_db().await;
+        let repo = db.attestation_repo();
+        for i in 0..15 {
+            let incident_id = Uuid::new_v4();
+            let created_at = (Utc::now() - Duration::minutes(i)).to_rfc3339();
+            let affected_agents = serde_json::to_string(&vec![format!("agent-{}", i)]).unwrap();
+            sqlx::query(
+                "INSERT INTO correlated_incidents (id, correlation_type, severity, \
+                 affected_agents, failure_type, created_at, updated_at, failure_count, status) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(incident_id.to_string())
+            .bind("temporal")
+            .bind("high")
+            .bind(&affected_agents)
+            .bind("QUOTE_INVALID")
+            .bind(&created_at)
+            .bind(&created_at)
+            .bind(1_i64)
+            .bind("open")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+
+        let mut filter = IncidentFilter::new();
+        filter.page_size = 5_000;
+        filter.max_page_size = 10;
+        let page = repo.correlate_incidents(filter).await.unwrap();
+        assert_eq!(page.page_size, 10);
+        assert_eq!(page.items.len(), 10);
+        assert_eq!(page.total_items, 15);
+        assert_eq!(page.total_pages, 2);
+    }
+
+    #[tokio::test]
+    async fn sqlite_correlate_incidents_ordering_is_stable_across_pages() {
+        let db = test_db().await;
+        let repo = db.attestation_repo();
+        let timestamp = Utc::now();
+        let mut ids = Vec::new();
+        for _ in 0..6 {
+            let incident_id = Uuid::new_v4();
+            ids.push(incident_id);
+            let affected_agents = serde_json::to_string(&vec!["agent-1"]).unwrap();
+            sqlx::query(
+                "INSERT INTO correlated_incidents (id, correlation_type, severity, \
+                 affected_agents, failure_type, created_at, updated_at, failure_count, status) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(incident_id.to_string())
+            .bind("temporal")
+            .bind("high")
+            .bind(&affected_agents)
+            .bind("QUOTE_INVALID")
+            .bind(timestamp.to_rfc3339())
+            .bind(timestamp.to_rfc3339())
+            .bind(1_i64)
+            .bind("open")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        ids.sort();
+
+        let mut seen = Vec::new();
+        for page_number in 1..=3 {
+            let mut filter = IncidentFilter::new();
+            filter.page = page_number;
+            filter.page_size = 2;
+            filter.max_page_size = 100;
+            let page = repo.correlate_incidents(filter).await.unwrap();
+            assert_eq!(page.items.len(), 2);
+            seen.extend(page.items.iter().map(|inc| inc.id));
+        }
+        assert_eq!(seen, ids, "same-timestamp rows must order by ID");
     }
 
     #[tokio::test]

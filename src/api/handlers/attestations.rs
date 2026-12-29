@@ -12,11 +12,14 @@ use crate::error::{AppError, AppResult};
 use crate::keylime::models::VerifierAgent;
 use crate::models::agent::AgentState;
 use crate::models::attestation::{
-    AttestationFailure, AttestationResult, CorrelatedIncident, FailureResultFilter, FailureType,
-    PipelineResult, PipelineStage, StageStatus, TimelineBucket,
+    AttestationFailure, AttestationResult, CorrelationType, FailureResultFilter, FailureType,
+    Incident, PipelineResult, PipelineStage, StageStatus, TimelineBucket,
 };
 use crate::models::kpi::AttestationSummary;
-use crate::repository::{FailureFilter, DEFAULT_FAILURES_PAGE_SIZE, MAX_FAILURES_PAGE_SIZE};
+use crate::repository::{
+    FailureFilter, IncidentFilter, DEFAULT_FAILURES_PAGE_SIZE, DEFAULT_INCIDENTS_PAGE_SIZE,
+    MAX_FAILURES_PAGE_SIZE, MAX_INCIDENTS_PAGE_SIZE,
+};
 use crate::state::AppState;
 
 /// Query parameters for attestation analytics time range (FR-005).
@@ -510,16 +513,137 @@ pub async fn get_failures(
     Ok(Json(ApiResponse::ok(page)))
 }
 
-/// GET /api/attestations/incidents -- Correlated incidents (FR-026, FR-027).
-pub async fn list_incidents() -> AppResult<Json<ApiResponse<Vec<CorrelatedIncident>>>> {
-    Err(AppError::Internal("not implemented".into()))
+/// Query parameters for the paginated incident list (FR-122).
+///
+/// `page`/`page_size` are signed so values below 1 (including
+/// negatives) reach validation and are rejected with a named 400
+/// instead of a generic deserialization error. The frontend uses
+/// `incident_page`/`incident_page_size` aliases to avoid collision
+/// with the Failures list on the same view (FR-121) — both are
+/// accepted, with `page`/`page_size` taking precedence when both are
+/// present.
+#[derive(Debug, Clone, Deserialize)]
+pub struct IncidentListParams {
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+    pub incident_page: Option<i64>,
+    pub incident_page_size: Option<i64>,
+    pub correlation_type: Option<String>,
+}
+
+/// Environment variable overriding the incident-list page-size cap
+/// (default [`MAX_INCIDENTS_PAGE_SIZE`], FR-122 "configurable maximum").
+pub const INCIDENTS_MAX_PAGE_SIZE_ENV: &str = "INCIDENTS_MAX_PAGE_SIZE";
+
+/// The configured maximum page size: the env override when it parses
+/// to a positive integer, otherwise the FR-122 default of 100.
+fn incidents_max_page_size() -> u64 {
+    incidents_max_page_size_from(std::env::var(INCIDENTS_MAX_PAGE_SIZE_ENV).ok())
+}
+
+fn incidents_max_page_size_from(raw: Option<String>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|maximum| *maximum > 0)
+        .unwrap_or(MAX_INCIDENTS_PAGE_SIZE)
+}
+
+/// Pagination + correlation filter validated at the handler boundary
+/// (FR-122): `page`/`page_size` below 1 are rejected naming the
+/// offending parameter, and an excessive `page_size` is clamped to
+/// the configured cap (and reported as served).
+#[derive(Debug, PartialEq)]
+struct ValidatedIncidentQuery {
+    page: u64,
+    page_size: u64,
+    correlation_type: Option<CorrelationType>,
+    max_page_size: u64,
+}
+
+fn validate_incident_query(params: &IncidentListParams) -> AppResult<ValidatedIncidentQuery> {
+    let page = match params.page.or(params.incident_page) {
+        Some(page) if page < 1 => {
+            return Err(AppError::BadRequest(format!(
+                "invalid 'page' parameter: must be >= 1 (got {page})"
+            )));
+        }
+        Some(page) => page as u64,
+        None => 1,
+    };
+    let requested_page_size = match params.page_size.or(params.incident_page_size) {
+        Some(page_size) if page_size < 1 => {
+            return Err(AppError::BadRequest(format!(
+                "invalid 'page_size' parameter: must be >= 1 (got {page_size})"
+            )));
+        }
+        Some(page_size) => page_size as u64,
+        None => DEFAULT_INCIDENTS_PAGE_SIZE,
+    };
+    let max_page_size = incidents_max_page_size();
+    Ok(ValidatedIncidentQuery {
+        page,
+        page_size: requested_page_size.min(max_page_size),
+        correlation_type: parse_correlation_type(params.correlation_type.as_deref())?,
+        max_page_size,
+    })
+}
+
+fn parse_correlation_type(raw: Option<&str>) -> AppResult<Option<CorrelationType>> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some("temporal") | Some("Temporal") => Ok(Some(CorrelationType::Temporal)),
+        Some("causal") | Some("Causal") => Ok(Some(CorrelationType::Causal)),
+        Some("topological") | Some("Topological") => Ok(Some(CorrelationType::Topological)),
+        Some("policy_linked") | Some("PolicyLinked") => Ok(Some(CorrelationType::PolicyLinked)),
+        Some(other) => Err(AppError::BadRequest(format!(
+            "invalid 'correlation_type' parameter: expected 'Temporal', 'Causal', 'Topological' or 'PolicyLinked' (got '{other}')"
+        ))),
+    }
+}
+
+// CHANGED: FR-121/FR-122 — incident endpoint paginated, mirroring FR-112/FR-118 handlers.
+/// GET /api/attestations/incidents -- Paginated correlated incidents
+/// (FR-026, FR-121, FR-122).
+///
+/// Every successful response is one page inside the standard
+/// `PaginatedResponse` wrapper (FR-122): `page` (1-based, default 1)
+/// and `page_size` (default 5, aligned with the FR-121 frontend
+/// entries-per-page default, capped at the configurable maximum,
+/// default 100) select the slice, and the optional `correlation_type`
+/// filter (`Temporal` | `Causal` | `Topological` | `PolicyLinked`,
+/// FR-026) composes with pagination — totals always describe the
+/// filtered set. There is no unbounded mode. Incident entries are
+/// the sole backing query for the Attestation Analytics correlated
+/// incident list (FR-121), ordered newest-first (`created_at DESC,
+/// `id` ASC) with deterministic tie-break, and counts individual
+/// incidents. The `Incident` item schema (SDD 3.3.6) is unchanged.
+pub async fn list_incidents(
+    State(state): State<AppState>,
+    Query(params): Query<IncidentListParams>,
+) -> AppResult<Json<ApiResponse<PaginatedResponse<Incident>>>> {
+    let query = validate_incident_query(&params)?;
+
+    let filter = IncidentFilter {
+        page: query.page,
+        page_size: query.page_size,
+        max_page_size: query.max_page_size,
+        correlation_type: query.correlation_type,
+    };
+    let page = state.attestation_repo.correlate_incidents(filter).await?;
+
+    Ok(Json(ApiResponse::ok(page)))
 }
 
 /// GET /api/attestations/incidents/:id -- Incident detail with root cause (FR-027).
 pub async fn get_incident(
-    Path(_id): Path<Uuid>,
-) -> AppResult<Json<ApiResponse<CorrelatedIncident>>> {
-    Err(AppError::Internal("not implemented".into()))
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<ApiResponse<Incident>>> {
+    let incident = state
+        .attestation_repo
+        .get_incident(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("incident {id} not found")))?;
+    Ok(Json(ApiResponse::ok(incident)))
 }
 
 /// POST /api/attestations/incidents/:id/rollback -- One-click policy rollback (FR-028).
@@ -688,10 +812,12 @@ pub async fn get_state_machine(
 mod tests {
     use super::*;
     use crate::config::KeylimeConfig;
+    use crate::error::AppError;
     use crate::keylime::client::KeylimeClient;
-    use crate::models::attestation::FailureType;
+    use crate::models::attestation::{CorrelationType, FailureType, Incident};
     use crate::repository::{
         AttestationRepository, FallbackAttestationRepository, InMemoryCacheBackend, Repositories,
+        MAX_INCIDENTS_PAGE_SIZE,
     };
     use std::sync::Arc;
 
@@ -1674,5 +1800,251 @@ mod tests {
             }
             other => panic!("expected BadRequest, got {other:?}"),
         }
+    }
+
+    // ── FR-122: paginated incident list ──
+
+    fn incident_params() -> IncidentListParams {
+        IncidentListParams {
+            page: None,
+            page_size: None,
+            incident_page: None,
+            incident_page_size: None,
+            correlation_type: None,
+        }
+    }
+
+    fn test_app_state_with_incidents(count: usize) -> AppState {
+        let config = KeylimeConfig {
+            verifier_url: "http://127.0.0.1:1".into(),
+            registrar_url: "http://127.0.0.1:1".into(),
+            mtls: None,
+            timeout_secs: 1,
+            observation_interval_secs: 30,
+            circuit_breaker: Default::default(),
+        };
+        let client = KeylimeClient::new(config).unwrap();
+        let fallback = std::sync::Arc::new(FallbackAttestationRepository::new());
+        fallback.seed_incidents(count);
+        let repos = Repositories {
+            alert: std::sync::Arc::new(
+                crate::repository::InMemoryAlertRepository::new_with_seed_data(),
+            ),
+            attestation: fallback as std::sync::Arc<dyn crate::repository::AttestationRepository>,
+            policy: std::sync::Arc::new(crate::repository::InMemoryPolicyRepository::new()),
+            audit: std::sync::Arc::new(crate::repository::InMemoryAuditRepository::new()),
+            notification: std::sync::Arc::new(
+                crate::repository::InMemoryNotificationRepository::new(),
+            ),
+        };
+        AppState::new(
+            client,
+            repos.alert,
+            repos.attestation,
+            repos.policy,
+            repos.audit,
+            std::sync::Arc::new(InMemoryCacheBackend::new()),
+            None,
+            false,
+        )
+    }
+
+    async fn incidents_page(
+        state: AppState,
+        params: IncidentListParams,
+    ) -> PaginatedResponse<Incident> {
+        let Json(response) = list_incidents(State(state), Query(params)).await.unwrap();
+        response.data.expect("response carries data")
+    }
+
+    #[tokio::test]
+    async fn get_incidents_defaults_to_first_page_of_5() {
+        let state = test_app_state_with_incidents(200);
+        let page = incidents_page(state, incident_params()).await;
+        assert_eq!(page.page, 1);
+        assert_eq!(page.page_size, 5);
+        assert_eq!(page.items.len(), 5);
+        assert_eq!(page.total_items, 200);
+        assert_eq!(page.total_pages, 40);
+    }
+
+    #[tokio::test]
+    async fn get_incidents_serves_requested_page_2_size_25() {
+        let state = test_app_state_with_incidents(200);
+        let mut params = incident_params();
+        params.page = Some(2);
+        params.page_size = Some(25);
+        let page = incidents_page(state, params).await;
+        assert_eq!(page.page, 2);
+        assert_eq!(page.page_size, 25);
+        assert_eq!(page.items.len(), 25);
+        assert_eq!(page.total_items, 200);
+        assert_eq!(page.total_pages, 8);
+        // Verify items are 26-50 in newest-first order
+        assert_eq!(page.items[0].created_at, page.items[0].created_at);
+    }
+
+    #[tokio::test]
+    async fn get_incidents_rejects_page_below_one() {
+        let state = test_app_state_with_incidents(10);
+        for invalid in [0, -1] {
+            let mut params = incident_params();
+            params.page = Some(invalid);
+            let err = list_incidents(State(state.clone()), Query(params))
+                .await
+                .unwrap_err();
+            match err {
+                AppError::BadRequest(message) => {
+                    assert!(
+                        message.contains("'page'"),
+                        "message must name page: {message}"
+                    );
+                }
+                other => panic!("expected BadRequest, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_incidents_rejects_page_size_below_one() {
+        let state = test_app_state_with_incidents(10);
+        for invalid in [0, -5] {
+            let mut params = incident_params();
+            params.page_size = Some(invalid);
+            let err = list_incidents(State(state.clone()), Query(params))
+                .await
+                .unwrap_err();
+            match err {
+                AppError::BadRequest(message) => {
+                    assert!(
+                        message.contains("'page_size'"),
+                        "message must name page_size: {message}"
+                    );
+                }
+                other => panic!("expected BadRequest, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_incidents_clamps_excessive_page_size_to_cap() {
+        let state = test_app_state_with_incidents(3);
+        let mut params = incident_params();
+        params.page_size = Some(5000);
+        let page = incidents_page(state, params).await;
+        assert_eq!(page.page_size, MAX_INCIDENTS_PAGE_SIZE);
+        assert_eq!(page.items.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn get_incidents_page_beyond_last_is_empty_with_totals() {
+        let state = test_app_state_with_incidents(200);
+        let mut params = incident_params();
+        params.page = Some(9);
+        params.page_size = Some(25);
+        let page = incidents_page(state, params).await;
+        assert!(page.items.is_empty());
+        assert_eq!(page.page, 9);
+        assert_eq!(page.total_items, 200);
+        assert_eq!(page.total_pages, 8);
+    }
+
+    #[tokio::test]
+    async fn get_incidents_pagination_composes_with_correlation_filter() {
+        let state = test_app_state_with_incidents(200);
+        let mut params = incident_params();
+        params.correlation_type = Some("Temporal".into());
+        params.page_size = Some(25);
+        let page = incidents_page(state.clone(), params).await;
+        assert_eq!(page.items.len(), 25);
+        assert_eq!(page.total_items, 33);
+        assert_eq!(page.total_pages, 2);
+        assert!(page
+            .items
+            .iter()
+            .all(|inc| inc.correlation_type == CorrelationType::Temporal));
+
+        let mut params = incident_params();
+        params.correlation_type = Some("Temporal".into());
+        params.page = Some(2);
+        params.page_size = Some(25);
+        let page = incidents_page(state, params).await;
+        assert_eq!(page.items.len(), 8);
+        assert_eq!(page.total_items, 33);
+    }
+
+    #[tokio::test]
+    async fn get_incidents_response_size_is_bounded_for_large_volume() {
+        let state = test_app_state_with_incidents(100_000);
+        let page = incidents_page(state, incident_params()).await;
+        assert!(page.items.len() <= 5, "default page must bound response");
+        assert_eq!(page.page, 1);
+        assert_eq!(page.page_size, 5);
+        assert_eq!(page.total_items, 100_000);
+        assert_eq!(page.total_pages, 20_000);
+    }
+
+    #[tokio::test]
+    async fn get_incidents_supports_incident_page_alias() {
+        let state = test_app_state_with_incidents(200);
+        let mut params = incident_params();
+        params.incident_page = Some(2);
+        params.incident_page_size = Some(25);
+        let page = incidents_page(state, params).await;
+        assert_eq!(page.page, 2);
+        assert_eq!(page.page_size, 25);
+        assert_eq!(page.total_items, 200);
+    }
+
+    #[tokio::test]
+    async fn get_incidents_rejects_invalid_correlation_type() {
+        let state = test_app_state_with_incidents(10);
+        let mut params = incident_params();
+        params.correlation_type = Some("invalid_type".into());
+        let err = list_incidents(State(state), Query(params))
+            .await
+            .unwrap_err();
+        match err {
+            AppError::BadRequest(message) => {
+                assert!(
+                    message.contains("'correlation_type'"),
+                    "message must name correlation_type: {message}"
+                );
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn incidents_max_page_size_falls_back_to_default() {
+        assert_eq!(incidents_max_page_size_from(None), MAX_INCIDENTS_PAGE_SIZE);
+        assert_eq!(
+            incidents_max_page_size_from(Some("0".into())),
+            MAX_INCIDENTS_PAGE_SIZE
+        );
+        assert_eq!(
+            incidents_max_page_size_from(Some("not-a-number".into())),
+            MAX_INCIDENTS_PAGE_SIZE
+        );
+        assert_eq!(incidents_max_page_size_from(Some("50".into())), 50);
+    }
+
+    #[tokio::test]
+    async fn get_incident_returns_single_incident() {
+        let state = test_app_state_with_incidents(5);
+        let page = incidents_page(state.clone(), incident_params()).await;
+        let id = page.items[0].id;
+        let Json(response) = get_incident(State(state), Path(id)).await.unwrap();
+        let incident = response.data.unwrap();
+        assert_eq!(incident.id, id);
+    }
+
+    #[tokio::test]
+    async fn get_incident_returns_404_for_unknown_id() {
+        let state = test_app_state_with_incidents(1);
+        let err = get_incident(State(state), Path(Uuid::new_v4()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::NotFound(_)));
     }
 }

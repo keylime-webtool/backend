@@ -120,7 +120,15 @@ CREATE TABLE IF NOT EXISTS correlated_incidents (
     correlation_type TEXT NOT NULL,
     suggested_root_cause TEXT,
     recommended_action TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    severity TEXT,
+    affected_agents TEXT,
+    failure_type TEXT,
+    updated_at TEXT,
+    failure_count INTEGER,
+    root_cause TEXT,
+    audit_link TEXT,
+    status TEXT
 );
 
 CREATE TABLE IF NOT EXISTS notifications (
@@ -166,6 +174,20 @@ impl SqliteDb {
             if !trimmed.is_empty() {
                 sqlx::query(trimmed).execute(&self.pool).await?;
             }
+        }
+        // Migrate existing correlated_incidents tables that were created
+        // before FR-121/FR-122 added the paginated Incident columns.
+        for ddl in [
+            "ALTER TABLE correlated_incidents ADD COLUMN severity TEXT",
+            "ALTER TABLE correlated_incidents ADD COLUMN affected_agents TEXT",
+            "ALTER TABLE correlated_incidents ADD COLUMN failure_type TEXT",
+            "ALTER TABLE correlated_incidents ADD COLUMN updated_at TEXT",
+            "ALTER TABLE correlated_incidents ADD COLUMN failure_count INTEGER",
+            "ALTER TABLE correlated_incidents ADD COLUMN root_cause TEXT",
+            "ALTER TABLE correlated_incidents ADD COLUMN audit_link TEXT",
+            "ALTER TABLE correlated_incidents ADD COLUMN status TEXT",
+        ] {
+            let _ = sqlx::query(ddl).execute(&self.pool).await;
         }
         Ok(())
     }
