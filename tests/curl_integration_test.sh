@@ -866,12 +866,21 @@ else
 fi
 echo ""
 
-# -- Attestation incidents (stubs) --
+# -- Attestation incidents (FR-121/FR-122) --
 echo "  Attestation Incidents"
 echo "  ---------------------"
 INCIDENT_ID="00000000-0000-4000-8000-000000000001"
-run_stub_test "List incidents"        "GET"  "/api/attestations/incidents"
-run_stub_test "Get incident"          "GET"  "/api/attestations/incidents/${INCIDENT_ID}"
+# CHANGED: FR-121/FR-122 — incident endpoint paginated (FR-122), sole backing query for FR-121
+run_test "List incidents (paginated)"         "/api/attestations/incidents" ".success" "true"
+run_test "  default page 1"                   "/api/attestations/incidents" ".data.page" "1"
+run_test "  default page_size 5"              "/api/attestations/incidents" ".data.page_size" "5"
+run_test "  paginated wrapper present"        "/api/attestations/incidents" "(.data | has(\"items\") and has(\"total_items\") and has(\"total_pages\"))" "true"
+run_test "List incidents page 2 size 25"      "/api/attestations/incidents?page=2&page_size=25" ".data.page" "2"
+run_test "List incidents capped page_size"    "/api/attestations/incidents?page_size=5000" ".data.page_size" "100"
+# Direct 404 status check for unknown incident (FR-027)
+TOTAL=$((TOTAL + 1)); printf "  %-55s " "Get incident 404 for unknown id"
+INCIDENT_404_STATUS=$(curl -s -o /dev/null -w '%{http_code}' "${BACKEND_URL}/api/attestations/incidents/${INCIDENT_ID}")
+if [ "$INCIDENT_404_STATUS" = "404" ]; then green "PASS"; PASSED=$((PASSED+1)); else red "FAIL (expected 404, got ${INCIDENT_404_STATUS})"; FAILED=$((FAILED+1)); fi
 run_stub_test "Rollback incident"     "POST" "/api/attestations/incidents/${INCIDENT_ID}/rollback"
 echo ""
 

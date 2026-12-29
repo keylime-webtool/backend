@@ -146,6 +146,26 @@ pub struct CorrelatedIncident {
     pub created_at: DateTime<Utc>,
 }
 
+/// Correlated incident for the paginated incident list (FR-026, FR-027,
+/// SDD 3.3.6). Incidents are derived from attestation history; no
+/// upstream incident API exists (NFR-003). Ordering for pagination is
+/// `created_at DESC, id ASC` (deterministic tie-break).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Incident {
+    pub id: Uuid,
+    pub correlation_type: CorrelationType,
+    pub severity: String,
+    pub affected_agents: Vec<String>,
+    pub failure_type: FailureType,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub failure_count: usize,
+    pub root_cause: Option<String>,
+    pub recommended_action: Option<String>,
+    pub audit_link: Option<String>,
+    pub status: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CorrelationType {

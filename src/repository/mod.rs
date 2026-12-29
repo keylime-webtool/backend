@@ -14,8 +14,9 @@ pub use alert::{
     MAX_ALERTS_PAGE_SIZE,
 };
 pub use attestation::{
-    AttestationRepository, FailureFilter, FallbackAttestationRepository,
-    DEFAULT_FAILURES_PAGE_SIZE, MAX_FAILURES_PAGE_SIZE,
+    AttestationRepository, FailureFilter, FallbackAttestationRepository, IncidentFilter,
+    DEFAULT_FAILURES_PAGE_SIZE, DEFAULT_INCIDENTS_PAGE_SIZE, MAX_FAILURES_PAGE_SIZE,
+    MAX_INCIDENTS_PAGE_SIZE,
 };
 pub use audit::{AuditFilter, AuditRepository, InMemoryAuditRepository};
 pub use cache::{CacheBackend, InMemoryCacheBackend, RedisCacheBackend};
