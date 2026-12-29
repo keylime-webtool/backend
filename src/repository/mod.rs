@@ -38,6 +38,18 @@ impl Repositories {
     pub fn in_memory() -> Self {
         Self {
             alert: Arc::new(InMemoryAlertRepository::new_with_seed_data()),
+            attestation: Arc::new(FallbackAttestationRepository::new_with_seed_data()),
+            policy: Arc::new(InMemoryPolicyRepository::new()),
+            audit: Arc::new(InMemoryAuditRepository::new()),
+            notification: Arc::new(InMemoryNotificationRepository::new()),
+        }
+    }
+
+    /// In-memory repositories without mock incident seeding (used by
+    /// unit tests that expect an empty incident list).
+    pub fn in_memory_empty() -> Self {
+        Self {
+            alert: Arc::new(InMemoryAlertRepository::new_with_seed_data()),
             attestation: Arc::new(FallbackAttestationRepository::new()),
             policy: Arc::new(InMemoryPolicyRepository::new()),
             audit: Arc::new(InMemoryAuditRepository::new()),

@@ -90,6 +90,51 @@ impl Default for IncidentFilter {
     }
 }
 
+/// Generate deterministic mock incidents for testing and demo seeding
+/// (FR-121/FR-122). The first 33 are `Temporal` (to satisfy the
+/// `?correlation_type=Temporal → 33/2` fixture), the remainder cycle
+/// through `Causal`, `Topological`, and `PolicyLinked`. Ordering is
+/// already `created_at DESC, id ASC` so pagination is deterministic.
+pub fn mock_incidents(count: usize) -> Vec<Incident> {
+    let now = Utc::now();
+    let mut incidents = Vec::with_capacity(count);
+    for i in 0..count {
+        let correlation_type = if i < 33 {
+            CorrelationType::Temporal
+        } else {
+            match (i - 33) % 3 {
+                0 => CorrelationType::Causal,
+                1 => CorrelationType::Topological,
+                _ => CorrelationType::PolicyLinked,
+            }
+        };
+        let id = Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!("incident-{}-{:?}", i, correlation_type).as_bytes(),
+        );
+        incidents.push(Incident {
+            id,
+            correlation_type,
+            severity: "high".into(),
+            affected_agents: vec![format!("agent-{}", i % 50)],
+            failure_type: FailureType::QuoteInvalid,
+            created_at: now - Duration::minutes(i as i64),
+            updated_at: now - Duration::minutes(i as i64),
+            failure_count: 1,
+            root_cause: Some("test root cause".into()),
+            recommended_action: Some("investigate".into()),
+            audit_link: None,
+            status: "open".into(),
+        });
+    }
+    incidents.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    incidents
+}
+
 /// Filter carried through `AttestationRepository::list_failures`
 /// (FR-112): time range, optional FR-110 result category, and the
 /// requested page. Implementations filter first, then slice exactly
@@ -200,6 +245,7 @@ pub trait AttestationRepository: Send + Sync + 'static {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> AppResult<u64>;
+    async fn seed_if_empty(&self) {}
 }
 
 /// Distribute `total` events across `n` buckets with deterministic variation.
@@ -268,6 +314,14 @@ impl FallbackAttestationRepository {
         }
     }
 
+    /// In-memory repository pre-populated with 200 mock incidents
+    /// (FR-121/FR-122 demo data). Mirrors `InMemoryAlertRepository::new_with_seed_data`.
+    pub fn new_with_seed_data() -> Self {
+        let repo = Self::new();
+        repo.seed_incidents(200);
+        repo
+    }
+
     /// Insert an incident directly (test helper / future correlation engine).
     pub fn insert_incident(&self, incident: Incident) {
         self.incidents.write().unwrap().push(incident);
@@ -280,46 +334,8 @@ impl FallbackAttestationRepository {
     /// pagination tests to generate 200 or 100_000 incidents without
     /// manual per-incident construction.
     pub fn seed_incidents(&self, count: usize) {
-        let now = Utc::now();
         let mut incidents = self.incidents.write().unwrap();
-        incidents.clear();
-        incidents.reserve(count);
-        for i in 0..count {
-            let correlation_type = if i < 33 {
-                CorrelationType::Temporal
-            } else {
-                match (i - 33) % 3 {
-                    0 => CorrelationType::Causal,
-                    1 => CorrelationType::Topological,
-                    _ => CorrelationType::PolicyLinked,
-                }
-            };
-            // Deterministic UUID v5 from correlation key for stable id ordering.
-            let id = Uuid::new_v5(
-                &Uuid::NAMESPACE_OID,
-                format!("incident-{}-{:?}", i, correlation_type).as_bytes(),
-            );
-            incidents.push(Incident {
-                id,
-                correlation_type,
-                severity: "high".into(),
-                affected_agents: vec![format!("agent-{}", i % 50)],
-                failure_type: FailureType::QuoteInvalid,
-                created_at: now - Duration::minutes(i as i64),
-                updated_at: now - Duration::minutes(i as i64),
-                failure_count: 1,
-                root_cause: Some("test root cause".into()),
-                recommended_action: Some("investigate".into()),
-                audit_link: None,
-                status: "open".into(),
-            });
-        }
-        // Ensure ordering matches repository contract: newest first.
-        incidents.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        *incidents = mock_incidents(count);
     }
 
     /// Clear all stored incidents (test helper).
@@ -556,6 +572,16 @@ impl AttestationRepository for FallbackAttestationRepository {
             })
             .count();
         Ok(count as u64)
+    }
+
+    async fn seed_if_empty(&self) {
+        let should_seed = {
+            let incidents = self.incidents.read().unwrap();
+            incidents.is_empty()
+        };
+        if should_seed {
+            self.seed_incidents(200);
+        }
     }
 }
 

@@ -415,6 +415,54 @@ impl AttestationRepository for SqliteAttestationRepository {
 
         Ok(row.get::<i64, _>("cnt") as u64)
     }
+
+    async fn seed_if_empty(&self) {
+        let count: Result<(i64,), _> = sqlx::query_as("SELECT COUNT(*) FROM correlated_incidents")
+            .fetch_one(&self.pool)
+            .await;
+        match count {
+            Ok((0,)) => {
+                tracing::info!("seeding correlated_incidents table with mock data");
+                for incident in crate::repository::attestation::mock_incidents(200) {
+                    if let Err(e) = self.insert_incident(&incident).await {
+                        tracing::warn!("failed to seed incident {}: {e}", incident.id);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("failed to check incidents count for seeding: {e}"),
+        }
+    }
+}
+
+impl SqliteAttestationRepository {
+    async fn insert_incident(&self, incident: &Incident) -> AppResult<()> {
+        let affected_agents_json =
+            serde_json::to_string(&incident.affected_agents).unwrap_or_else(|_| "[]".into());
+        let failure_type = serialize_enum(&incident.failure_type);
+        let correlation_type = serialize_enum(&incident.correlation_type);
+        sqlx::query(
+            "INSERT INTO correlated_incidents (id, correlation_type, severity, \
+             affected_agents, failure_type, created_at, updated_at, failure_count, \
+             root_cause, recommended_action, audit_link, status) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(incident.id.to_string())
+        .bind(correlation_type)
+        .bind(&incident.severity)
+        .bind(&affected_agents_json)
+        .bind(failure_type)
+        .bind(incident.created_at.to_rfc3339())
+        .bind(incident.updated_at.to_rfc3339())
+        .bind(incident.failure_count as i64)
+        .bind(&incident.root_cause)
+        .bind(&incident.recommended_action)
+        .bind(&incident.audit_link)
+        .bind(&incident.status)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
