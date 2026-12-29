@@ -424,7 +424,7 @@ only the issuer URL changes.
 **1. Start Keycloak** (stands in for e.g. sso.redhat.com):
 
 ```bash
-bash scripts/deploy-keycloak.sh
+bash scripts/deploy-keycloak-container.sh
 ```
 
 The script is idempotent — it starts the container (podman preferred,

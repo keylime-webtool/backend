@@ -117,8 +117,10 @@ async fn main() -> anyhow::Result<()> {
             let repos = db.repositories();
             if seed_mock_data {
                 repos.alert.seed_if_empty().await;
-                repos.attestation.seed_if_empty().await;
             }
+            // Always seed incidents if empty so the paginated incident list is demonstrable
+            // in mock/demo mode (FR-121/FR-122) even when seed_mock_data is off.
+            repos.attestation.seed_if_empty().await;
             repos
         }
         Ok(url) => {
