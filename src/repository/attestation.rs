@@ -42,6 +42,7 @@ pub struct IncidentFilter {
     pub page_size: u64,
     pub max_page_size: u64,
     pub correlation_type: Option<CorrelationType>,
+    pub include_orphans: bool,
 }
 
 impl IncidentFilter {
@@ -52,6 +53,7 @@ impl IncidentFilter {
             page_size: DEFAULT_INCIDENTS_PAGE_SIZE,
             max_page_size: MAX_INCIDENTS_PAGE_SIZE,
             correlation_type: None,
+            include_orphans: false,
         }
     }
 
@@ -125,6 +127,7 @@ pub fn mock_incidents(count: usize) -> Vec<Incident> {
             recommended_action: Some("investigate".into()),
             audit_link: None,
             status: "open".into(),
+            orphan: false,
         });
     }
     incidents.sort_by(|a, b| {
@@ -378,16 +381,22 @@ impl FallbackAttestationRepository {
         failures
     }
 
-    /// Incidents matching the optional correlation type, ordered
-    /// newest-first by `created_at` with deterministic `id` tie-break
-    /// (FR-122). Filtering applies before pagination so totals
-    /// describe the filtered set.
-    fn incident_results(&self, correlation_type: Option<CorrelationType>) -> Vec<Incident> {
+    /// Incidents matching the optional correlation type and orphan
+    /// inclusion, ordered newest-first by `created_at` with
+    /// deterministic `id` tie-break (FR-122, FR-026/122 SDD 3.3.6).
+    /// Filtering applies before pagination so totals describe the
+    /// filtered set.
+    fn incident_results(
+        &self,
+        correlation_type: Option<CorrelationType>,
+        include_orphans: bool,
+    ) -> Vec<Incident> {
         let incidents = self.incidents.read().unwrap();
         let mut filtered: Vec<Incident> = incidents
             .iter()
             .filter(|incident| {
                 correlation_type.map_or(true, |filter| incident.correlation_type == filter)
+                    && (include_orphans || !incident.orphan)
             })
             .cloned()
             .collect();
@@ -517,7 +526,7 @@ impl AttestationRepository for FallbackAttestationRepository {
         &self,
         filter: IncidentFilter,
     ) -> AppResult<PaginatedResponse<Incident>> {
-        let incidents = self.incident_results(filter.correlation_type);
+        let incidents = self.incident_results(filter.correlation_type, filter.include_orphans);
         let total_items = incidents.len() as u64;
         let offset = filter.offset() as usize;
         let items = incidents
@@ -984,6 +993,7 @@ mod tests {
                 recommended_action: None,
                 audit_link: None,
                 status: "open".into(),
+                orphan: false,
             });
         }
         ids.sort();

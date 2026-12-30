@@ -164,6 +164,8 @@ pub struct Incident {
     pub recommended_action: Option<String>,
     pub audit_link: Option<String>,
     pub status: String,
+    #[serde(default)]
+    pub orphan: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
