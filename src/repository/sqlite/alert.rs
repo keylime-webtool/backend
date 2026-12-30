@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, QueryBuilder, Row, Sqlite, SqlitePool};
@@ -6,7 +8,7 @@ use uuid::Uuid;
 use crate::api::response::PaginatedResponse;
 use crate::error::AppResult;
 use crate::models::alert::{seed_alerts, Alert, AlertSummary};
-use crate::repository::alert::AlertFilter;
+use crate::repository::alert::{AlertFilter, SummaryFilter};
 use crate::repository::AlertRepository;
 
 pub struct SqliteAlertRepository {
@@ -98,6 +100,26 @@ fn alert_page_query(filter: &AlertFilter) -> QueryBuilder<Sqlite> {
     builder
 }
 
+/// Shared `WHERE` binds for the summary aggregations (FR-085): same
+/// loose-string filters as the list, plus `include_mock` (FR-118).
+fn bind_summary_where(builder: &mut QueryBuilder<Sqlite>, filter: &SummaryFilter) {
+    if !filter.include_mock {
+        builder.push(" AND mock = 0");
+    }
+    if let Some(severity) = &filter.severity {
+        builder.push(" AND severity = ");
+        builder.push_bind(severity.clone());
+    }
+    if let Some(state) = &filter.state {
+        builder.push(" AND state = ");
+        builder.push_bind(state.clone());
+    }
+    if let Some(alert_type) = &filter.alert_type {
+        builder.push(" AND alert_type = ");
+        builder.push_bind(alert_type.clone());
+    }
+}
+
 #[async_trait]
 impl AlertRepository for SqliteAlertRepository {
     async fn list(&self, filter: AlertFilter) -> AppResult<PaginatedResponse<Alert>> {
@@ -166,44 +188,89 @@ impl AlertRepository for SqliteAlertRepository {
             .map_err(|e| e.to_string())
     }
 
-    async fn summary(&self, include_mock: bool) -> AlertSummary {
-        let mock_filter = if include_mock { "" } else { "WHERE mock = 0" };
-        let sql = format!(
-            "SELECT
-                COUNT(*) FILTER (WHERE severity = 'critical') AS critical,
-                COUNT(*) FILTER (WHERE severity = 'warning') AS warnings,
-                COUNT(*) FILTER (WHERE severity = 'info') AS info,
-                COUNT(*) FILTER (WHERE severity = 'critical'
-                    AND state NOT IN ('resolved', 'dismissed')) AS active_critical,
-                COUNT(*) FILTER (WHERE severity = 'warning'
-                    AND state NOT IN ('resolved', 'dismissed')) AS active_warnings
-            FROM alerts {mock_filter}",
+    async fn summary(&self, filter: SummaryFilter) -> AlertSummary {
+        // Totals over the filtered set (FR-085/118): the FILTER clauses
+        // mirror the in-memory counts; WHERE binds the loose-string
+        // filters (unknown values → empty, not error).
+        let mut totals_builder = QueryBuilder::new(
+            "SELECT \
+                 COUNT(*) FILTER (WHERE severity = 'critical') AS critical, \
+                 COUNT(*) FILTER (WHERE severity = 'warning') AS warnings, \
+                 COUNT(*) FILTER (WHERE severity = 'info') AS info, \
+                 COUNT(*) FILTER (WHERE severity = 'critical' \
+                     AND state NOT IN ('resolved', 'dismissed')) AS active_critical, \
+                 COUNT(*) FILTER (WHERE severity = 'warning' \
+                     AND state NOT IN ('resolved', 'dismissed')) AS active_warnings \
+             FROM alerts WHERE 1=1",
         );
-        // Audited: only the static `mock_filter` fragment is interpolated;
-        // no user input is embedded in the SQL string.
-        let row = sqlx::query(AssertSqlSafe(sql)).fetch_one(&self.pool).await;
+        bind_summary_where(&mut totals_builder, &filter);
+        let totals_row = totals_builder.build().fetch_one(&self.pool).await;
 
-        match row {
-            Ok(r) => {
-                let active_critical = r.get::<i64, _>("active_critical") as u64;
-                let active_warnings = r.get::<i64, _>("active_warnings") as u64;
-                AlertSummary {
-                    critical: r.get::<i64, _>("critical") as u64,
-                    warnings: r.get::<i64, _>("warnings") as u64,
-                    info: r.get::<i64, _>("info") as u64,
-                    active_alerts: active_critical + active_warnings,
-                    active_critical,
-                    active_warnings,
-                }
+        let (critical, warnings, info, active_critical, active_warnings) = match totals_row {
+            Ok(r) => (
+                r.get::<i64, _>("critical") as u64,
+                r.get::<i64, _>("warnings") as u64,
+                r.get::<i64, _>("info") as u64,
+                r.get::<i64, _>("active_critical") as u64,
+                r.get::<i64, _>("active_warnings") as u64,
+            ),
+            Err(_) => (0, 0, 0, 0, 0),
+        };
+        let active_alerts = active_critical + active_warnings;
+
+        // Breakdowns: one GROUP BY per dimension (severity/type/state).
+        // Each query re-binds the same WHERE so breakdowns reflect the
+        // full filtered set, not a paginated slice.
+        let mut by_severity: BTreeMap<String, u64> = BTreeMap::new();
+        let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
+        let mut by_state: BTreeMap<String, u64> = BTreeMap::new();
+
+        let mut sev_builder =
+            QueryBuilder::new("SELECT severity as k, COUNT(*) as cnt FROM alerts WHERE 1=1");
+        bind_summary_where(&mut sev_builder, &filter);
+        sev_builder.push(" GROUP BY severity");
+        if let Ok(rows) = sev_builder.build().fetch_all(&self.pool).await {
+            for r in rows {
+                let k: String = r.get("k");
+                let cnt: i64 = r.get("cnt");
+                by_severity.insert(k, cnt as u64);
             }
-            Err(_) => AlertSummary {
-                critical: 0,
-                warnings: 0,
-                info: 0,
-                active_alerts: 0,
-                active_critical: 0,
-                active_warnings: 0,
-            },
+        }
+
+        let mut type_builder =
+            QueryBuilder::new("SELECT alert_type as k, COUNT(*) as cnt FROM alerts WHERE 1=1");
+        bind_summary_where(&mut type_builder, &filter);
+        type_builder.push(" GROUP BY alert_type");
+        if let Ok(rows) = type_builder.build().fetch_all(&self.pool).await {
+            for r in rows {
+                let k: String = r.get("k");
+                let cnt: i64 = r.get("cnt");
+                by_type.insert(k, cnt as u64);
+            }
+        }
+
+        let mut state_builder =
+            QueryBuilder::new("SELECT state as k, COUNT(*) as cnt FROM alerts WHERE 1=1");
+        bind_summary_where(&mut state_builder, &filter);
+        state_builder.push(" GROUP BY state");
+        if let Ok(rows) = state_builder.build().fetch_all(&self.pool).await {
+            for r in rows {
+                let k: String = r.get("k");
+                let cnt: i64 = r.get("cnt");
+                by_state.insert(k, cnt as u64);
+            }
+        }
+
+        AlertSummary {
+            critical,
+            warnings,
+            info,
+            active_alerts,
+            active_critical,
+            active_warnings,
+            by_severity,
+            by_type,
+            by_state,
         }
     }
 
@@ -748,13 +815,126 @@ mod tests {
     #[tokio::test]
     async fn sqlite_summary() {
         let (repo, _, _, _) = seeded_repo().await;
-        let summary = repo.summary(true).await;
+        let summary = repo.summary(SummaryFilter::new(true)).await;
         assert_eq!(summary.critical, 1);
         assert_eq!(summary.warnings, 1);
         assert_eq!(summary.info, 1);
         assert_eq!(summary.active_critical, 1);
         assert_eq!(summary.active_warnings, 1);
         assert_eq!(summary.active_alerts, 2);
+        // Breakdowns (FR-085) must be populated even via SQLite
+        assert_eq!(summary.by_severity.get("critical"), Some(&1));
+        assert_eq!(summary.by_severity.get("warning"), Some(&1));
+        assert_eq!(summary.by_severity.get("info"), Some(&1));
+        assert_eq!(summary.by_state.get("new"), Some(&1));
+        assert_eq!(summary.by_state.get("acknowledged"), Some(&1));
+        assert_eq!(summary.by_state.get("resolved"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn sqlite_summary_filtered_by_severity() {
+        let (repo, _, _, _) = seeded_repo().await;
+        let mut filter = SummaryFilter::new(true);
+        filter.severity = Some("critical".into());
+        let summary = repo.summary(filter).await;
+        assert_eq!(summary.critical, 1);
+        assert_eq!(summary.warnings, 0);
+        assert_eq!(summary.by_severity.get("critical"), Some(&1));
+        assert_eq!(summary.by_state.get("new"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn sqlite_summary_filtered_by_state() {
+        let (repo, _, _, _) = seeded_repo().await;
+        let mut filter = SummaryFilter::new(true);
+        filter.state = Some("resolved".into());
+        let summary = repo.summary(filter).await;
+        assert_eq!(summary.info, 1);
+        assert_eq!(summary.by_state.get("resolved"), Some(&1));
+        assert_eq!(summary.by_severity.get("info"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn sqlite_summary_filtered_by_type() {
+        let db = test_db().await;
+        let repo: Arc<dyn AlertRepository> = Arc::new(db.alert_repo());
+        insert_alert(
+            &db.pool,
+            &make_alert(
+                "e0000001-0000-4000-8000-000000000001",
+                AlertSeverity::Critical,
+                AlertState::New,
+            ),
+        )
+        .await
+        .unwrap();
+        let mut second = make_alert(
+            "e0000001-0000-4000-8000-000000000002",
+            AlertSeverity::Warning,
+            AlertState::New,
+        );
+        second.alert_type = AlertType::CertExpiry;
+        insert_alert(&db.pool, &second).await.unwrap();
+        let mut filter = SummaryFilter::new(true);
+        filter.alert_type = Some("cert_expiry".into());
+        let summary = repo.summary(filter).await;
+        assert_eq!(summary.warnings, 1);
+        assert_eq!(summary.critical, 0);
+        assert_eq!(summary.by_type.get("cert_expiry"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn sqlite_summary_by_type_and_state_breakdowns() {
+        let (repo, _, _, _) = seeded_repo().await;
+        let summary = repo.summary(SummaryFilter::new(true)).await;
+        assert_eq!(summary.by_type.get("attestation_failure"), Some(&3));
+        assert_eq!(summary.by_state.get("acknowledged"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn sqlite_summary_unknown_filter_yields_empty() {
+        let (repo, _, _, _) = seeded_repo().await;
+        let mut filter = SummaryFilter::new(true);
+        filter.severity = Some("no_such".into());
+        let summary = repo.summary(filter).await;
+        assert_eq!(summary.critical, 0);
+        assert!(summary.by_severity.is_empty());
+        assert!(summary.by_type.is_empty());
+        assert!(summary.by_state.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqlite_summary_respects_include_mock() {
+        let db = test_db().await;
+        let repo: Arc<dyn AlertRepository> = Arc::new(db.alert_repo());
+        // Insert non-mock + check mock flag filtering
+        let mut alert = make_alert(
+            "e0000001-0000-4000-8000-000000000010",
+            AlertSeverity::Critical,
+            AlertState::New,
+        );
+        alert.mock = true;
+        insert_alert(&db.pool, &alert).await.unwrap();
+        let summary_with = repo.summary(SummaryFilter::new(true)).await;
+        assert_eq!(summary_with.critical, 1);
+        let summary_without = repo.summary(SummaryFilter::new(false)).await;
+        assert_eq!(summary_without.critical, 0);
+        assert!(summary_without.by_severity.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqlite_summary_filters_compose() {
+        let (repo, _, _, _) = seeded_repo().await;
+        let filter = SummaryFilter {
+            severity: Some("critical".into()),
+            state: Some("new".into()),
+            alert_type: None,
+            include_mock: true,
+        };
+        let summary = repo.summary(filter).await;
+        assert_eq!(summary.critical, 1);
+        assert_eq!(summary.by_severity.get("critical"), Some(&1));
+        assert_eq!(summary.by_state.get("new"), Some(&1));
     }
 
     #[tokio::test]

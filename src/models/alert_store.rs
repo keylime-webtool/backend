@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::RwLock;
 
 use chrono::{Duration, Utc};
@@ -230,6 +231,24 @@ impl AlertStore {
 
         let active_alerts = active_critical + active_warnings;
 
+        let mut by_severity: BTreeMap<String, u64> = BTreeMap::new();
+        let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
+        let mut by_state: BTreeMap<String, u64> = BTreeMap::new();
+        for alert in alerts.iter() {
+            let sev = serde_json::to_string(&alert.severity)
+                .map(|j| j.trim_matches('"').to_string())
+                .unwrap_or_default();
+            let ty = serde_json::to_string(&alert.alert_type)
+                .map(|j| j.trim_matches('"').to_string())
+                .unwrap_or_default();
+            let st = serde_json::to_string(&alert.state)
+                .map(|j| j.trim_matches('"').to_string())
+                .unwrap_or_default();
+            *by_severity.entry(sev).or_insert(0) += 1;
+            *by_type.entry(ty).or_insert(0) += 1;
+            *by_state.entry(st).or_insert(0) += 1;
+        }
+
         AlertSummary {
             critical,
             warnings,
@@ -237,6 +256,9 @@ impl AlertStore {
             active_alerts,
             active_critical,
             active_warnings,
+            by_severity,
+            by_type,
+            by_state,
         }
     }
 

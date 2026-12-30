@@ -11,7 +11,9 @@ use crate::models::alert::{Alert, AlertSeverity, AlertSummary};
 use crate::models::notification::{
     KeylimeNotificationType, NotificationFilter, NotificationRecord,
 };
-use crate::repository::{AlertFilter, DEFAULT_ALERTS_PAGE_SIZE, MAX_ALERTS_PAGE_SIZE};
+use crate::repository::{
+    AlertFilter, SummaryFilter, DEFAULT_ALERTS_PAGE_SIZE, MAX_ALERTS_PAGE_SIZE,
+};
 use crate::state::AppState;
 
 /// Query parameters for the paginated alert list (FR-118).
@@ -139,11 +141,42 @@ pub async fn list_alerts(
     Ok(Json(ApiResponse::ok(page)))
 }
 
-/// GET /api/alerts/summary -- Alert summary KPIs for dashboard.
+/// Query parameters for the filtered summary (FR-085): the same
+/// loose-string severity/type/state filters as the list, without
+/// pagination — totals describe the full filtered set so donut charts
+/// stay correct (FR-118). Pagination aliases (`page`/`page_size`/
+/// `per_page`) are accepted but ignored for backward compat with the
+/// currently deployed frontend (FR-117).
+#[derive(Debug, Deserialize)]
+pub struct AlertSummaryParams {
+    pub severity: Option<String>,
+    pub state: Option<String>,
+    #[serde(rename = "type")]
+    pub alert_type: Option<String>,
+    // Pagination aliases: accepted and ignored (FR-118 forbids unbounded
+    // GET /api/alerts; only summary aggregates the full filtered set).
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+    pub per_page: Option<i64>,
+}
+
+/// GET /api/alerts/summary -- Alert summary KPIs + breakdowns (FR-085).
+///
+/// Returns `AlertSummary` with `by_severity` / `by_type` / `by_state`
+/// aggregated over the full filtered set (FR-118). Filters use loose-
+/// string matching: unknown values yield empty breakdowns and zero
+/// totals, not a 400, mirroring `GET /api/alerts`.
 pub async fn get_summary(
     State(state): State<AppState>,
+    Query(params): Query<AlertSummaryParams>,
 ) -> AppResult<Json<ApiResponse<AlertSummary>>> {
-    let summary = state.alert_repo.summary(state.seed_mock_data()).await;
+    let filter = SummaryFilter {
+        severity: params.severity,
+        state: params.state,
+        alert_type: params.alert_type,
+        include_mock: state.seed_mock_data(),
+    };
+    let summary = state.alert_repo.summary(filter).await;
     Ok(Json(ApiResponse::ok(summary)))
 }
 
@@ -799,5 +832,226 @@ mod tests {
         let state = state_with_notifications().await;
         let result = mark_notification_read(State(state), Path(Uuid::nil())).await;
         assert!(matches!(result, Err(AppError::NotFound(_))));
+    }
+
+    // ── Summary (FR-085) — breakdowns over the full filtered set, not the page slice ──
+
+    fn summary_params(
+        severity: Option<&str>,
+        state_filter: Option<&str>,
+        alert_type: Option<&str>,
+    ) -> AlertSummaryParams {
+        AlertSummaryParams {
+            severity: severity.map(|s| s.to_string()),
+            state: state_filter.map(|s| s.to_string()),
+            alert_type: alert_type.map(|s| s.to_string()),
+            page: None,
+            page_size: None,
+            per_page: None,
+        }
+    }
+
+    async fn summary_for(state: AppState, params: AlertSummaryParams) -> AlertSummary {
+        let Json(response) = get_summary(State(state), Query(params)).await.unwrap();
+        response.data.expect("summary carries data")
+    }
+
+    #[tokio::test]
+    async fn get_summary_returns_breakdowns_for_full_filtered_set() {
+        // state_with_runtime_alerts creates non-mock alerts so the default
+        // seed_mock_data=false still includes them (FR-085 totals must not
+        // be a paginated slice).
+        let state = state_with_runtime_alerts(12).await;
+        // Add a mix of severities/types/states by creating extra alerts
+        let extra = Alert {
+            id: Uuid::parse_str("f0000000-0000-4000-8000-000000000099").unwrap(),
+            alert_type: crate::models::alert::AlertType::CertExpiry,
+            severity: AlertSeverity::Info,
+            description: "extra".into(),
+            affected_agents: vec!["agent-2".into()],
+            state: crate::models::alert::AlertState::Resolved,
+            created_timestamp: chrono::Utc::now(),
+            acknowledged_timestamp: None,
+            assigned_to: None,
+            investigation_notes: None,
+            root_cause: None,
+            resolution: None,
+            auto_resolved: false,
+            escalation_count: 0,
+            sla_window: None,
+            source: "test".into(),
+            external_ticket_id: None,
+            mock: false,
+        };
+        state.alert_repo.create(&extra).await.unwrap();
+
+        let summary = summary_for(state, summary_params(None, None, None)).await;
+        // 12 runtime warning + 1 extra info = 13 total
+        assert_eq!(summary.warnings, 12);
+        assert_eq!(summary.info, 1);
+        assert_eq!(summary.critical, 0);
+        assert_eq!(summary.by_severity.get("warning"), Some(&12));
+        assert_eq!(summary.by_severity.get("info"), Some(&1));
+        assert_eq!(summary.by_type.get("attestation_failure"), Some(&12));
+        assert_eq!(summary.by_type.get("cert_expiry"), Some(&1));
+        assert_eq!(summary.by_state.get("new"), Some(&12));
+        assert_eq!(summary.by_state.get("resolved"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn get_summary_filters_by_severity_state_type() {
+        let state = state_with_runtime_alerts(4).await;
+        // Inject a diversified alert so filtering actually narrows
+        let diversified = Alert {
+            id: Uuid::parse_str("f0000000-0000-4000-8000-0000000000aa").unwrap(),
+            alert_type: crate::models::alert::AlertType::CertExpiry,
+            severity: AlertSeverity::Critical,
+            description: "critical cert".into(),
+            affected_agents: vec!["agent-9".into()],
+            state: crate::models::alert::AlertState::Resolved,
+            created_timestamp: chrono::Utc::now(),
+            acknowledged_timestamp: None,
+            assigned_to: None,
+            investigation_notes: None,
+            root_cause: None,
+            resolution: None,
+            auto_resolved: false,
+            escalation_count: 0,
+            sla_window: None,
+            source: "test".into(),
+            external_ticket_id: None,
+            mock: false,
+        };
+        state.alert_repo.create(&diversified).await.unwrap();
+
+        // severity=warning → only the 4 runtime warnings
+        let warning = summary_for(state.clone(), summary_params(Some("warning"), None, None)).await;
+        assert_eq!(warning.warnings, 4);
+        assert_eq!(warning.critical, 0);
+        assert_eq!(warning.by_severity.get("warning"), Some(&4));
+        assert!(!warning.by_severity.contains_key("critical"));
+
+        // severity=warning & state=resolved → none (runtime are new)
+        let empty = summary_for(
+            state.clone(),
+            summary_params(Some("warning"), Some("resolved"), None),
+        )
+        .await;
+        assert_eq!(empty.warnings, 0);
+        assert!(empty.by_severity.is_empty());
+
+        // type=cert_expiry → only the diversified critical cert alert
+        let by_type = summary_for(
+            state.clone(),
+            summary_params(None, None, Some("cert_expiry")),
+        )
+        .await;
+        assert_eq!(by_type.critical, 1);
+        assert_eq!(by_type.by_type.get("cert_expiry"), Some(&1));
+
+        // state=resolved → only the diversified alert
+        let by_state = summary_for(state, summary_params(None, Some("resolved"), None)).await;
+        assert_eq!(by_state.critical, 1);
+        assert_eq!(by_state.by_state.get("resolved"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn get_summary_unknown_filter_yields_empty_not_400() {
+        let state = state_with_runtime_alerts(3).await;
+        let summary =
+            summary_for(state, summary_params(Some("no_such_severity"), None, None)).await;
+        assert_eq!(summary.critical, 0);
+        assert_eq!(summary.warnings, 0);
+        assert_eq!(summary.info, 0);
+        assert_eq!(summary.active_alerts, 0);
+        assert!(summary.by_severity.is_empty());
+        assert!(summary.by_type.is_empty());
+        assert!(summary.by_state.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_summary_ignores_pagination_aliases() {
+        let state = state_with_runtime_alerts(12).await;
+        // Even with page=2&page_size=1 or per_page=1, totals must reflect the full set
+        let with_page = summary_for(
+            state.clone(),
+            AlertSummaryParams {
+                severity: None,
+                state: None,
+                alert_type: None,
+                page: Some(2),
+                page_size: Some(1),
+                per_page: None,
+            },
+        )
+        .await;
+        let with_per_page = summary_for(
+            state.clone(),
+            AlertSummaryParams {
+                severity: None,
+                state: None,
+                alert_type: None,
+                page: None,
+                page_size: None,
+                per_page: Some(1),
+            },
+        )
+        .await;
+        let plain = summary_for(state, summary_params(None, None, None)).await;
+        assert_eq!(with_page.warnings, plain.warnings);
+        assert_eq!(with_page.by_severity, plain.by_severity);
+        assert_eq!(with_per_page.warnings, plain.warnings);
+        assert_eq!(with_per_page.by_type, plain.by_type);
+    }
+
+    #[tokio::test]
+    async fn get_summary_severity_type_state_breakdowns_are_complete() {
+        let state = state_with_runtime_alerts(6).await;
+        // Add varied states/types
+        for (suffix, sev, st, ty) in [
+            (
+                "aa",
+                AlertSeverity::Critical,
+                crate::models::alert::AlertState::Acknowledged,
+                crate::models::alert::AlertType::PolicyViolation,
+            ),
+            (
+                "ab",
+                AlertSeverity::Info,
+                crate::models::alert::AlertState::Dismissed,
+                crate::models::alert::AlertType::PcrChange,
+            ),
+        ] {
+            let alert = Alert {
+                id: Uuid::parse_str(&format!("f0000000-0000-4000-8000-0000000000{suffix}"))
+                    .unwrap(),
+                alert_type: ty,
+                severity: sev,
+                description: "varied".into(),
+                affected_agents: vec!["agent-x".into()],
+                state: st,
+                created_timestamp: chrono::Utc::now(),
+                acknowledged_timestamp: None,
+                assigned_to: None,
+                investigation_notes: None,
+                root_cause: None,
+                resolution: None,
+                auto_resolved: false,
+                escalation_count: 0,
+                sla_window: None,
+                source: "test".into(),
+                external_ticket_id: None,
+                mock: false,
+            };
+            state.alert_repo.create(&alert).await.unwrap();
+        }
+        let summary = summary_for(state, summary_params(None, None, None)).await;
+        assert_eq!(summary.by_severity.get("critical"), Some(&1));
+        assert_eq!(summary.by_severity.get("warning"), Some(&6));
+        assert_eq!(summary.by_severity.get("info"), Some(&1));
+        assert_eq!(summary.by_type.get("policy_violation"), Some(&1));
+        assert_eq!(summary.by_type.get("pcr_change"), Some(&1));
+        assert_eq!(summary.by_state.get("acknowledged"), Some(&1));
+        assert_eq!(summary.by_state.get("dismissed"), Some(&1));
     }
 }

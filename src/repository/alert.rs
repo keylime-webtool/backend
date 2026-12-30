@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::RwLock;
 
 use async_trait::async_trait;
@@ -88,6 +89,37 @@ fn enum_label_matches(value: &impl serde::Serialize, filter: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Serialize an enum to its wire label (e.g. `Critical` → `"critical"`)
+/// for use as a `by_*` map key.
+fn enum_key(value: &impl serde::Serialize) -> String {
+    serde_json::to_string(value)
+        .map(|json| json.trim_matches('"').to_string())
+        .unwrap_or_default()
+}
+
+/// Filter for `AlertRepository::summary` (FR-085): the three loose-string
+/// filters plus `include_mock`, without pagination — totals describe the
+/// full filtered set (FR-118 forbids unbounded `GET /api/alerts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryFilter {
+    pub severity: Option<String>,
+    pub state: Option<String>,
+    pub alert_type: Option<String>,
+    pub include_mock: bool,
+}
+
+impl SummaryFilter {
+    /// Unfiltered summary (all severities/types/states).
+    pub fn new(include_mock: bool) -> Self {
+        Self {
+            severity: None,
+            state: None,
+            alert_type: None,
+            include_mock,
+        }
+    }
+}
+
 /// Shared predicate for the in-memory backend: mock visibility plus
 /// the three loose-string filters.
 fn alert_matches(
@@ -130,7 +162,11 @@ pub trait AlertRepository: Send + Sync + 'static {
     /// Insert a new runtime-generated alert (FR-049 automatic alert
     /// generation). The id must be pre-assigned by the caller.
     async fn create(&self, alert: &Alert) -> Result<(), String>;
-    async fn summary(&self, include_mock: bool) -> AlertSummary;
+    /// Aggregations over the full filtered set (FR-085): severity /
+    /// type / state breakdowns plus the legacy `critical/warnings/info`
+    /// counters and active counts — all derived from the same filtered
+    /// slice, never paginated (FR-118).
+    async fn summary(&self, filter: SummaryFilter) -> AlertSummary;
     async fn acknowledge(&self, id: Uuid) -> Result<(), String>;
     async fn investigate(&self, id: Uuid, assigned_to: Option<String>) -> Result<(), String>;
     async fn resolve(&self, id: Uuid, resolution: Option<String>) -> Result<(), String>;
@@ -250,44 +286,59 @@ impl AlertRepository for InMemoryAlertRepository {
         Ok(())
     }
 
-    async fn summary(&self, include_mock: bool) -> AlertSummary {
+    async fn summary(&self, filter: SummaryFilter) -> AlertSummary {
         let alerts = self.alerts.read().unwrap();
-        let visible = |a: &&Alert| include_mock || !a.mock;
-
-        let critical = alerts
+        let filtered: Vec<&Alert> = alerts
             .iter()
-            .filter(visible)
+            .filter(|a| {
+                alert_matches(
+                    a,
+                    filter.severity.as_deref(),
+                    filter.state.as_deref(),
+                    filter.alert_type.as_deref(),
+                    filter.include_mock,
+                )
+            })
+            .collect();
+
+        let critical = filtered
+            .iter()
             .filter(|a| a.severity == AlertSeverity::Critical)
             .count() as u64;
 
-        let warnings = alerts
+        let warnings = filtered
             .iter()
-            .filter(visible)
             .filter(|a| a.severity == AlertSeverity::Warning)
             .count() as u64;
 
-        let info = alerts
+        let info = filtered
             .iter()
-            .filter(visible)
             .filter(|a| a.severity == AlertSeverity::Info)
             .count() as u64;
 
         let is_active =
             |a: &&Alert| !matches!(a.state, AlertState::Resolved | AlertState::Dismissed);
 
-        let active_critical = alerts
+        let active_critical = filtered
             .iter()
-            .filter(visible)
             .filter(|a| a.severity == AlertSeverity::Critical && is_active(a))
             .count() as u64;
 
-        let active_warnings = alerts
+        let active_warnings = filtered
             .iter()
-            .filter(visible)
             .filter(|a| a.severity == AlertSeverity::Warning && is_active(a))
             .count() as u64;
 
         let active_alerts = active_critical + active_warnings;
+
+        let mut by_severity: BTreeMap<String, u64> = BTreeMap::new();
+        let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
+        let mut by_state: BTreeMap<String, u64> = BTreeMap::new();
+        for alert in &filtered {
+            *by_severity.entry(enum_key(&alert.severity)).or_insert(0) += 1;
+            *by_type.entry(enum_key(&alert.alert_type)).or_insert(0) += 1;
+            *by_state.entry(enum_key(&alert.state)).or_insert(0) += 1;
+        }
 
         AlertSummary {
             critical,
@@ -296,6 +347,9 @@ impl AlertRepository for InMemoryAlertRepository {
             active_alerts,
             active_critical,
             active_warnings,
+            by_severity,
+            by_type,
+            by_state,
         }
     }
 
@@ -720,13 +774,121 @@ mod tests {
     #[tokio::test]
     async fn summary_counts_active_alerts() {
         let repo = make_repo();
-        let summary = repo.summary(true).await;
+        let summary = repo.summary(SummaryFilter::new(true)).await;
         assert_eq!(summary.critical, 2);
         assert_eq!(summary.warnings, 2);
         assert_eq!(summary.info, 2);
         assert_eq!(summary.active_alerts, 4);
         assert_eq!(summary.active_critical, 2);
         assert_eq!(summary.active_warnings, 2);
+        // By-dimension breakdowns (FR-085) reflect the full set, not a page.
+        assert_eq!(summary.by_severity.get("critical"), Some(&2));
+        assert_eq!(summary.by_severity.get("warning"), Some(&2));
+        assert_eq!(summary.by_severity.get("info"), Some(&2));
+        assert_eq!(summary.by_state.get("new"), Some(&2));
+        assert_eq!(summary.by_state.get("resolved"), Some(&1));
+        assert_eq!(summary.by_state.get("dismissed"), Some(&1));
+        assert_eq!(summary.by_type.get("attestation_failure"), Some(&2));
+        assert_eq!(summary.by_type.get("cert_expiry"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn summary_filtered_by_severity() {
+        let repo = make_repo();
+        let mut filter = SummaryFilter::new(true);
+        filter.severity = Some("warning".into());
+        let summary = repo.summary(filter).await;
+        assert_eq!(summary.critical, 0);
+        assert_eq!(summary.warnings, 2);
+        assert_eq!(summary.info, 0);
+        assert_eq!(summary.by_severity.len(), 1);
+        assert_eq!(summary.by_severity.get("warning"), Some(&2));
+        // Totals still describe the filtered set.
+        assert_eq!(summary.by_state.get("new"), Some(&1));
+        assert_eq!(summary.by_state.get("acknowledged"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn summary_filtered_by_state() {
+        let repo = make_repo();
+        let mut filter = SummaryFilter::new(true);
+        filter.state = Some("resolved".into());
+        let summary = repo.summary(filter).await;
+        assert_eq!(summary.critical, 0);
+        assert_eq!(summary.warnings, 0);
+        assert_eq!(summary.info, 1);
+        assert_eq!(summary.by_state.get("resolved"), Some(&1));
+        assert_eq!(summary.by_type.get("pcr_change"), Some(&1));
+        assert_eq!(summary.by_severity.get("info"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn summary_filtered_by_type() {
+        let repo = make_repo();
+        let mut filter = SummaryFilter::new(true);
+        filter.alert_type = Some("attestation_failure".into());
+        let summary = repo.summary(filter).await;
+        assert_eq!(summary.critical, 1);
+        assert_eq!(summary.warnings, 1);
+        assert_eq!(summary.info, 0);
+        assert_eq!(summary.by_type.get("attestation_failure"), Some(&2));
+    }
+
+    #[tokio::test]
+    async fn summary_by_type_and_state_breakdowns() {
+        let repo = make_repo();
+        let summary = repo.summary(SummaryFilter::new(true)).await;
+        // by_type covers every distinct alert_type in seed data
+        assert_eq!(summary.by_type.get("policy_violation"), Some(&1));
+        assert_eq!(summary.by_type.get("pcr_change"), Some(&1));
+        assert_eq!(summary.by_type.get("clock_skew"), Some(&1));
+        // by_state covers every distinct lifecycle state
+        assert_eq!(summary.by_state.get("new"), Some(&2));
+        assert_eq!(summary.by_state.get("acknowledged"), Some(&1));
+        assert_eq!(summary.by_state.get("under_investigation"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn summary_unknown_filter_yields_empty() {
+        let repo = make_repo();
+        let mut filter = SummaryFilter::new(true);
+        filter.severity = Some("no_such_severity".into());
+        let summary = repo.summary(filter).await;
+        assert_eq!(summary.critical, 0);
+        assert_eq!(summary.warnings, 0);
+        assert_eq!(summary.info, 0);
+        assert_eq!(summary.active_alerts, 0);
+        assert!(summary.by_severity.is_empty());
+        assert!(summary.by_type.is_empty());
+        assert!(summary.by_state.is_empty());
+    }
+
+    #[tokio::test]
+    async fn summary_respects_include_mock_flag() {
+        let repo = make_repo();
+        // Seed data is all mock → include_mock=false yields empty
+        let summary = repo.summary(SummaryFilter::new(false)).await;
+        assert_eq!(summary.critical, 0);
+        assert_eq!(summary.warnings, 0);
+        assert_eq!(summary.info, 0);
+        assert!(summary.by_severity.is_empty());
+    }
+
+    #[tokio::test]
+    async fn summary_filters_compose() {
+        let repo = make_repo();
+        let filter = SummaryFilter {
+            severity: Some("critical".into()),
+            state: Some("new".into()),
+            alert_type: None,
+            include_mock: true,
+        };
+        let summary = repo.summary(filter).await;
+        // Only a000...001 matches critical + new
+        assert_eq!(summary.critical, 1);
+        assert_eq!(summary.warnings, 0);
+        assert_eq!(summary.by_severity.get("critical"), Some(&1));
+        assert_eq!(summary.by_state.get("new"), Some(&1));
     }
 
     #[tokio::test]
@@ -766,7 +928,7 @@ mod tests {
             handles.push(tokio::spawn(async move {
                 let _ = repo.list_all(None, None, true).await;
                 let _ = repo.get(id).await;
-                let _ = repo.summary(true).await;
+                let _ = repo.summary(SummaryFilter::new(true)).await;
             }));
         }
 

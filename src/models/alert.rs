@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -71,6 +73,10 @@ pub struct Alert {
 }
 
 /// Summary statistics for the dashboard.
+///
+/// `by_severity` / `by_type` / `by_state` reflect the full filtered set
+/// (FR-085) so donut charts stay correct after FR-118 pagination — they
+/// are aggregates over every matching alert, not the paginated slice.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlertSummary {
     pub critical: u64,
@@ -79,6 +85,12 @@ pub struct AlertSummary {
     pub active_alerts: u64,
     pub active_critical: u64,
     pub active_warnings: u64,
+    #[serde(default)]
+    pub by_severity: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub by_type: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub by_state: BTreeMap<String, u64>,
 }
 
 pub fn seed_alerts() -> Vec<Alert> {
