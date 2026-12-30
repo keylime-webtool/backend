@@ -4,6 +4,7 @@ use sqlx::{AssertSqlSafe, Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::error::AppResult;
+use crate::models::alert::{BulkMarkReadRequest, BulkMarkReadResponse};
 use crate::models::notification::{NotificationFilter, NotificationRecord};
 use crate::repository::NotificationRepository;
 
@@ -104,22 +105,10 @@ impl NotificationRepository for SqliteNotificationRepository {
     }
 
     async fn list(&self, filter: &NotificationFilter) -> AppResult<Vec<NotificationRecord>> {
-        let mut sql = "SELECT * FROM notifications WHERE 1=1".to_string();
-        let mut binds: Vec<String> = Vec::new();
-
-        if let Some(ref agent_id) = filter.agent_id {
-            sql.push_str(" AND agent_id = ?");
-            binds.push(agent_id.clone());
-        }
-        if let Some(keylime_type) = filter.keylime_type {
-            sql.push_str(" AND keylime_type = ?");
-            binds.push(serialize_enum(&keylime_type));
-        }
-        if let Some(severity) = filter.severity {
-            sql.push_str(" AND severity = ?");
-            binds.push(serialize_enum(&severity));
-        }
-        sql.push_str(" ORDER BY received_at DESC, id DESC");
+        let (clause, binds) = filter_clause(filter);
+        let sql = format!(
+            "SELECT * FROM notifications WHERE 1=1{clause} ORDER BY received_at DESC, id DESC"
+        );
 
         // Audited: `sql` is composed solely of static fragments; all
         // filter values are passed through `?` bind parameters below.
@@ -152,6 +141,121 @@ impl NotificationRepository for SqliteNotificationRepository {
             .await?;
         Ok(row.get::<i64, _>("n") as u64)
     }
+
+    async fn bulk_mark_read(
+        &self,
+        request: &BulkMarkReadRequest,
+    ) -> AppResult<BulkMarkReadResponse> {
+        if let Some(ids) = request.ids.as_ref() {
+            return self.bulk_mark_read_by_ids(ids).await;
+        }
+        if request.all {
+            let filter = request
+                .filter
+                .as_ref()
+                .map(|f| f.to_storage_filter())
+                .unwrap_or_default();
+            return self.bulk_mark_read_by_filter(&filter).await;
+        }
+        Ok(BulkMarkReadResponse {
+            updated: 0,
+            already_read: 0,
+        })
+    }
+
+    async fn count_unread(&self) -> AppResult<u64> {
+        let row = sqlx::query("SELECT COUNT(*) AS n FROM notifications WHERE read_at IS NULL")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.get::<i64, _>("n") as u64)
+    }
+}
+
+impl SqliteNotificationRepository {
+    async fn bulk_mark_read_by_ids(&self, ids: &[uuid::Uuid]) -> AppResult<BulkMarkReadResponse> {
+        if ids.is_empty() {
+            return Ok(BulkMarkReadResponse {
+                updated: 0,
+                already_read: 0,
+            });
+        }
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let select_sql = format!(
+            "SELECT COUNT(*) AS n FROM notifications WHERE id IN ({placeholders}) AND read_at IS NOT NULL"
+        );
+        // Audited: placeholders are static "?" fragments; ids are bound params.
+        let mut query = sqlx::query(AssertSqlSafe(select_sql));
+        for id in ids {
+            query = query.bind(id.to_string());
+        }
+        let already_read = query.fetch_one(&self.pool).await?.get::<i64, _>("n") as usize;
+
+        let update_sql = format!(
+            "UPDATE notifications SET read_at = ? WHERE id IN ({placeholders}) AND read_at IS NULL"
+        );
+        let now = Utc::now().to_rfc3339();
+        // Audited: same static construction as above.
+        let mut query = sqlx::query(AssertSqlSafe(update_sql)).bind(&now);
+        for id in ids {
+            query = query.bind(id.to_string());
+        }
+        let result = query.execute(&self.pool).await?;
+        let updated = result.rows_affected() as usize;
+
+        Ok(BulkMarkReadResponse {
+            updated,
+            already_read,
+        })
+    }
+
+    async fn bulk_mark_read_by_filter(
+        &self,
+        filter: &NotificationFilter,
+    ) -> AppResult<BulkMarkReadResponse> {
+        let (clause, binds) = filter_clause(filter);
+        let count_sql =
+            format!("SELECT COUNT(*) AS n FROM notifications WHERE read_at IS NOT NULL {clause}");
+        // Audited: clause is composed solely of static fragments; values bound below.
+        let mut query = sqlx::query(AssertSqlSafe(count_sql));
+        for bind in &binds {
+            query = query.bind(bind);
+        }
+        let already_read = query.fetch_one(&self.pool).await?.get::<i64, _>("n") as usize;
+
+        let update_sql =
+            format!("UPDATE notifications SET read_at = ? WHERE read_at IS NULL {clause}");
+        let now = Utc::now().to_rfc3339();
+        // Audited: same static construction.
+        let mut query = sqlx::query(AssertSqlSafe(update_sql)).bind(&now);
+        for bind in &binds {
+            query = query.bind(bind);
+        }
+        let result = query.execute(&self.pool).await?;
+        let updated = result.rows_affected() as usize;
+
+        Ok(BulkMarkReadResponse {
+            updated,
+            already_read,
+        })
+    }
+}
+
+fn filter_clause(filter: &NotificationFilter) -> (String, Vec<String>) {
+    let mut clause = String::new();
+    let mut binds = Vec::new();
+    if let Some(ref agent_id) = filter.agent_id {
+        clause.push_str(" AND agent_id = ?");
+        binds.push(agent_id.clone());
+    }
+    if let Some(keylime_type) = filter.keylime_type {
+        clause.push_str(" AND keylime_type = ?");
+        binds.push(serialize_enum(&keylime_type));
+    }
+    if let Some(severity) = filter.severity {
+        clause.push_str(" AND severity = ?");
+        binds.push(serialize_enum(&severity));
+    }
+    (clause, binds)
 }
 
 #[cfg(test)]

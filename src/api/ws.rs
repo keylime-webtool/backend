@@ -183,6 +183,20 @@ fn frame_message(event: &BusEvent) -> String {
     event.message.to_string()
 }
 
+/// Publish the caller's current unread notification count on the
+/// `notifications` channel (FR-100, SDD 3.4.3). Frontend bell icons
+/// subscribe to this channel to keep the badge in sync after bulk
+/// mark-read.
+pub fn broadcast_unread_count(state: &AppState, unread_count: u64) {
+    state.events().publish(BusEvent {
+        channel: EventChannel::Notifications,
+        message: serde_json::json!({
+            "type": "notifications.unread_count",
+            "data": {"unread_count": unread_count}
+        }),
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
+use crate::models::alert::{BulkMarkReadRequest, BulkMarkReadResponse};
 use crate::models::notification::{NotificationFilter, NotificationRecord};
 
 /// Persistence for ingested Keylime notification records (FR-096).
@@ -23,6 +24,14 @@ pub trait NotificationRepository: Send + Sync + 'static {
     async fn mark_read(&self, id: Uuid) -> AppResult<Option<NotificationRecord>>;
     /// Count records received at or after `since` (24h KPI, FR-001).
     async fn count_since(&self, since: DateTime<Utc>) -> AppResult<u64>;
+    /// Bulk mark read (FR-124): idempotent `all` with optional filter
+    /// or explicit `ids` list; returns updated vs already_read counts.
+    async fn bulk_mark_read(
+        &self,
+        request: &BulkMarkReadRequest,
+    ) -> AppResult<BulkMarkReadResponse>;
+    /// Count unread notifications (FR-100 broadcast).
+    async fn count_unread(&self) -> AppResult<u64>;
 }
 
 pub struct InMemoryNotificationRepository {
@@ -112,6 +121,60 @@ impl NotificationRepository for InMemoryNotificationRepository {
     async fn count_since(&self, since: DateTime<Utc>) -> AppResult<u64> {
         let records = self.records.read().unwrap();
         Ok(records.iter().filter(|r| r.received_at >= since).count() as u64)
+    }
+
+    async fn bulk_mark_read(
+        &self,
+        request: &BulkMarkReadRequest,
+    ) -> AppResult<BulkMarkReadResponse> {
+        let mut records = self.records.write().unwrap();
+        let now = Utc::now();
+        let mut updated = 0;
+        let mut already_read = 0;
+
+        if let Some(ids) = request.ids.as_ref() {
+            for target in ids {
+                if let Some(entry) = records.iter_mut().find(|r| &r.id == target) {
+                    count_and_mark(entry, now, &mut updated, &mut already_read);
+                }
+            }
+        } else if request.all {
+            let storage_filter = request
+                .filter
+                .as_ref()
+                .map(|f| f.to_storage_filter())
+                .unwrap_or_default();
+            for entry in records
+                .iter_mut()
+                .filter(|r| matches_filter(r, &storage_filter))
+            {
+                count_and_mark(entry, now, &mut updated, &mut already_read);
+            }
+        }
+
+        Ok(BulkMarkReadResponse {
+            updated,
+            already_read,
+        })
+    }
+
+    async fn count_unread(&self) -> AppResult<u64> {
+        let records = self.records.read().unwrap();
+        Ok(records.iter().filter(|r| r.read_at.is_none()).count() as u64)
+    }
+}
+
+fn count_and_mark(
+    record: &mut NotificationRecord,
+    now: DateTime<Utc>,
+    updated: &mut usize,
+    already_read: &mut usize,
+) {
+    if record.read_at.is_none() {
+        record.read_at = Some(now);
+        *updated += 1;
+    } else {
+        *already_read += 1;
     }
 }
 
