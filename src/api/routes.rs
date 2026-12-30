@@ -285,12 +285,20 @@ fn alert_routes(state: AppState) -> Router<AppState> {
             put(handlers::alerts::update_thresholds)
                 .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         )
-        .route("/notifications", get(handlers::alerts::list_notifications))
+        .route(
+            "/notifications",
+            get(handlers::notifications::list_notifications),
+        )
+        .route(
+            "/notifications/read",
+            put(handlers::notifications::bulk_mark_read)
+                .layer(middleware::from_fn_with_state(state.clone(), require_write)),
+        )
         .route(
             "/notifications/{id}/read",
             // Marking a notification read mutates shared state —
             // Operator+ (SR-003 matrix, same tier as alert lifecycle).
-            put(handlers::alerts::mark_notification_read)
+            put(handlers::notifications::mark_notification_read)
                 .layer(middleware::from_fn_with_state(state.clone(), require_write)),
         )
         .route("/{id}", get(handlers::alerts::get_alert))

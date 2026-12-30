@@ -261,6 +261,80 @@ pub enum DeliveryStatus {
     Retrying,
 }
 
+/// Filter for bulk mark-read (FR-124) — same predicate as `GET
+/// /api/alerts/notifications` (SDD 3.3.9). Stored as `Option` fields so
+/// an absent key means "do not filter on that dimension". `agent_id`
+/// is a plain string to match the frontend's `NotificationFilter` and
+/// the GET query param (UUID string when set).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationFilter {
+    #[serde(default)]
+    pub severity: Option<AlertSeverity>,
+    #[serde(default)]
+    pub keylime_type: Option<crate::models::notification::KeylimeNotificationType>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+impl NotificationFilter {
+    pub fn to_storage_filter(&self) -> crate::models::notification::NotificationFilter {
+        crate::models::notification::NotificationFilter {
+            agent_id: self.agent_id.clone(),
+            keylime_type: self.keylime_type,
+            severity: self.severity,
+        }
+    }
+}
+
+/// Request body for `PUT /api/alerts/notifications/read` (FR-124).
+///
+/// Frontend sends either `{ids:[...]}` or `{all:true, filter?}` — `all`
+/// defaults to `false` when absent so an `ids`-only payload validates.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkMarkReadRequest {
+    #[serde(default)]
+    pub ids: Option<Vec<Uuid>>,
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default)]
+    pub filter: Option<NotificationFilter>,
+}
+
+impl BulkMarkReadRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        let has_ids = self.ids.as_ref().is_some_and(|ids| !ids.is_empty());
+        let has_empty_ids = self.ids.as_ref().is_some_and(Vec::is_empty);
+        let has_all = self.all;
+
+        if has_empty_ids {
+            return Err("ids must not be empty when provided".into());
+        }
+
+        if has_ids && has_all {
+            return Err("provide either ids or all=true, not both".into());
+        }
+
+        if !has_ids && !has_all {
+            return Err("provide either ids or all=true".into());
+        }
+
+        if self.filter.is_some() && !has_all {
+            return Err("filter is only valid with all=true".into());
+        }
+
+        Ok(())
+    }
+}
+
+/// Response body for bulk mark-read (FR-124).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BulkMarkReadResponse {
+    pub updated: usize,
+    pub already_read: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

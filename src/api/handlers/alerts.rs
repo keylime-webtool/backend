@@ -363,6 +363,15 @@ pub async fn mark_notification_read(
     Ok(Json(ApiResponse::ok(record)))
 }
 
+/// PUT /api/alerts/notifications/read -- Bulk mark read (FR-124).
+/// Delegates to the canonical handler.
+pub async fn bulk_mark_read(
+    State(state): State<AppState>,
+    Json(value): Json<serde_json::Value>,
+) -> AppResult<Json<ApiResponse<crate::models::alert::BulkMarkReadResponse>>> {
+    crate::api::handlers::notifications::bulk_mark_read(State(state), Json(value)).await
+}
+
 /// PUT /api/alerts/thresholds -- Configure alert thresholds (FR-011, Admin only).
 #[derive(Debug, Deserialize)]
 pub struct ThresholdsConfig {
