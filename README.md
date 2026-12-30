@@ -225,7 +225,17 @@ curl http://localhost:8080/api/alerts | jq
 curl "http://localhost:8080/api/alerts?page=2&page_size=10" | jq
 curl "http://localhost:8080/api/alerts?severity=critical" | jq
 curl "http://localhost:8080/api/alerts?type=cert_expiry&state=new&page_size=25" | jq
+# Summary aggregates over the full filtered set (FR-085/118) so donut charts
+# (By Severity / By Type / By State) stay correct after pagination; it
+# supports the same severity/type/state filters as the list (unknown → 0)
+# and ignores page/page_size (FR-118 forbids unbounded list).
 curl http://localhost:8080/api/alerts/summary | jq
+curl "http://localhost:8080/api/alerts/summary?severity=warning&state=resolved" | jq
+# Example summary response (new breakdown fields are always present so old FE still parses):
+# {"data":{"critical":1,"warnings":2,"info":1,"active_alerts":3,"active_critical":1,"active_warnings":2,
+#          "by_severity":{"critical":1,"warning":2,"info":1},
+#          "by_type":{"attestation_failure":2,"cert_expiry":1,"pcr_change":1},
+#          "by_state":{"new":2,"acknowledged":1,"resolved":1}}}
 curl http://localhost:8080/api/alerts/a0000001-0000-4000-8000-000000000001 | jq
 # curl -X POST -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/alerts/a0000001-0000-4000-8000-000000000001/acknowledge | jq
 # curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \

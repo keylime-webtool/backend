@@ -66,7 +66,10 @@ mod tests {
             "in-memory alert repo should have seed data"
         );
 
-        let summary = repos.alert.summary(true).await;
+        let summary = repos
+            .alert
+            .summary(crate::repository::SummaryFilter::new(true))
+            .await;
         assert!(summary.critical > 0);
 
         let policies = repos.policy.list().await.unwrap();
@@ -93,7 +96,10 @@ mod tests {
         let alerts = repos.alert.list_all(None, None, true).await;
         assert!(alerts.is_empty(), "sqlite alert repo starts empty");
 
-        let summary = repos.alert.summary(true).await;
+        let summary = repos
+            .alert
+            .summary(crate::repository::SummaryFilter::new(true))
+            .await;
         assert_eq!(summary.critical, 0);
         assert_eq!(summary.active_alerts, 0);
 
@@ -529,7 +535,9 @@ mod tests {
             "[{label}] get Uuid::nil should return None"
         );
 
-        let summary = alert.summary(true).await;
+        let summary = alert
+            .summary(crate::repository::SummaryFilter::new(true))
+            .await;
         assert!(
             summary.critical > 0 || expected_critical == 0,
             "[{label}] summary critical count"
