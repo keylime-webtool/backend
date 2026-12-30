@@ -136,6 +136,14 @@ fn row_to_incident(row: &sqlx::sqlite::SqliteRow) -> Incident {
         .flatten()
         .unwrap_or_else(|| "open".to_string());
 
+    // No orphan column yet (backward compat); when present, honor it.
+    let orphan = row
+        .try_get::<Option<i64>, _>("orphan")
+        .ok()
+        .flatten()
+        .map(|value| value != 0)
+        .unwrap_or(false);
+
     Incident {
         id: Uuid::parse_str(row.get::<&str, _>("id")).expect("valid uuid"),
         correlation_type: parse_enum(row.get::<&str, _>("correlation_type")),
@@ -149,6 +157,7 @@ fn row_to_incident(row: &sqlx::sqlite::SqliteRow) -> Incident {
         recommended_action,
         audit_link,
         status,
+        orphan,
     }
 }
 

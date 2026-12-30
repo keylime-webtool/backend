@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::Json;
@@ -529,6 +529,7 @@ pub struct IncidentListParams {
     pub incident_page: Option<i64>,
     pub incident_page_size: Option<i64>,
     pub correlation_type: Option<String>,
+    pub include_orphans: Option<bool>,
 }
 
 /// Environment variable overriding the incident-list page-size cap
@@ -557,6 +558,7 @@ struct ValidatedIncidentQuery {
     page_size: u64,
     correlation_type: Option<CorrelationType>,
     max_page_size: u64,
+    include_orphans: bool,
 }
 
 fn validate_incident_query(params: &IncidentListParams) -> AppResult<ValidatedIncidentQuery> {
@@ -584,6 +586,7 @@ fn validate_incident_query(params: &IncidentListParams) -> AppResult<ValidatedIn
         page_size: requested_page_size.min(max_page_size),
         correlation_type: parse_correlation_type(params.correlation_type.as_deref())?,
         max_page_size,
+        include_orphans: params.include_orphans.unwrap_or(false),
     })
 }
 
@@ -600,9 +603,69 @@ fn parse_correlation_type(raw: Option<&str>) -> AppResult<Option<CorrelationType
     }
 }
 
+/// Fleet agent IDs as the union of verifier and registrar
+/// registrations (FR-119). NFR-016 fallback: verifier failure falls
+/// back to registrar; empty fleet disables orphan filtering to avoid
+/// hiding everything.
+async fn fleet_agent_ids(state: &AppState) -> HashSet<String> {
+    let verifier_ids = match state.keylime().list_verifier_agents().await {
+        Ok(ids) => ids,
+        Err(_) => {
+            return state
+                .keylime()
+                .list_registrar_agents()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+        }
+    };
+    let registrar_ids = state
+        .keylime()
+        .list_registrar_agents()
+        .await
+        .unwrap_or_default();
+    let mut fleet: HashSet<String> = verifier_ids.into_iter().collect();
+    fleet.extend(registrar_ids);
+    fleet
+}
+
+/// Fetch every incident matching `correlation_type` with orphans
+/// included, paginating through the repository so totals remain
+/// accurate even for large fleets (100k incidents). Used to annotate
+/// orphan status before the handler's own filtering and pagination.
+async fn fetch_all_incidents(
+    state: &AppState,
+    correlation_type: Option<CorrelationType>,
+) -> AppResult<Vec<Incident>> {
+    let mut all = Vec::new();
+    let mut page: u64 = 1;
+    const FETCH_PAGE_SIZE: u64 = 1000;
+    loop {
+        let filter = IncidentFilter {
+            page,
+            page_size: FETCH_PAGE_SIZE,
+            max_page_size: FETCH_PAGE_SIZE,
+            correlation_type,
+            include_orphans: true,
+        };
+        let paged = state.attestation_repo.correlate_incidents(filter).await?;
+        let total = paged.total_items;
+        all.extend(paged.items);
+        if all.len() as u64 >= total {
+            break;
+        }
+        page += 1;
+        if page > 10_000 {
+            break;
+        }
+    }
+    Ok(all)
+}
+
 // CHANGED: FR-121/FR-122 — incident endpoint paginated, mirroring FR-112/FR-118 handlers.
 /// GET /api/attestations/incidents -- Paginated correlated incidents
-/// (FR-026, FR-121, FR-122).
+/// (FR-026, FR-121, FR-122, FR-026/FR-122 SDD 3.3.6 orphan handling).
 ///
 /// Every successful response is one page inside the standard
 /// `PaginatedResponse` wrapper (FR-122): `page` (1-based, default 1)
@@ -615,22 +678,55 @@ fn parse_correlation_type(raw: Option<&str>) -> AppResult<Option<CorrelationType
 /// the sole backing query for the Attestation Analytics correlated
 /// incident list (FR-121), ordered newest-first (`created_at DESC,
 /// `id` ASC) with deterministic tie-break, and counts individual
-/// incidents. The `Incident` item schema (SDD 3.3.6) is unchanged.
+/// incidents. Each incident carries `orphan: bool` (SDD 3.3.6) set
+/// when any `affected_agents` entry is absent from the fleet union
+/// (verifier + registrar, NFR-016 verifier-fails→registrar); when
+/// `include_orphans=false` (default) orphans are filtered before
+/// pagination, so totals describe the filtered set (FR-026, SDD
+/// 3.3.11).
 pub async fn list_incidents(
     State(state): State<AppState>,
     Query(params): Query<IncidentListParams>,
 ) -> AppResult<Json<ApiResponse<PaginatedResponse<Incident>>>> {
     let query = validate_incident_query(&params)?;
 
+    let fleet = fleet_agent_ids(&state).await;
+
+    let all_incidents = fetch_all_incidents(&state, query.correlation_type).await?;
+
+    let mut annotated: Vec<Incident> = all_incidents
+        .into_iter()
+        .map(|mut incident| {
+            let is_orphan = if fleet.is_empty() {
+                false
+            } else {
+                incident
+                    .affected_agents
+                    .iter()
+                    .any(|agent_id| !fleet.contains(agent_id))
+            };
+            incident.orphan = is_orphan;
+            incident
+        })
+        .collect();
+
+    if !query.include_orphans {
+        annotated.retain(|incident| !incident.orphan);
+    }
+
     let filter = IncidentFilter {
         page: query.page,
         page_size: query.page_size,
         max_page_size: query.max_page_size,
         correlation_type: query.correlation_type,
+        include_orphans: query.include_orphans,
     };
-    let page = state.attestation_repo.correlate_incidents(filter).await?;
+    let total_items = annotated.len() as u64;
+    let offset = filter.offset() as usize;
+    let page_size = filter.served_page_size() as usize;
+    let items = annotated.into_iter().skip(offset).take(page_size).collect();
 
-    Ok(Json(ApiResponse::ok(page)))
+    Ok(Json(ApiResponse::ok(filter.paginated(items, total_items))))
 }
 
 /// GET /api/attestations/incidents/:id -- Incident detail with root cause (FR-027).
@@ -638,11 +734,18 @@ pub async fn get_incident(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<ApiResponse<Incident>>> {
-    let incident = state
+    let mut incident = state
         .attestation_repo
         .get_incident(id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("incident {id} not found")))?;
+    let fleet = fleet_agent_ids(&state).await;
+    if !fleet.is_empty() {
+        incident.orphan = incident
+            .affected_agents
+            .iter()
+            .any(|agent_id| !fleet.contains(agent_id));
+    }
     Ok(Json(ApiResponse::ok(incident)))
 }
 
@@ -1811,6 +1914,7 @@ mod tests {
             incident_page: None,
             incident_page_size: None,
             correlation_type: None,
+            include_orphans: None,
         }
     }
 
